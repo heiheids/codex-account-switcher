@@ -40,6 +40,7 @@ namespace CodexAccountSwitcher
         public string Plan;
         public string Note;
         public string AuthJson;
+        internal ApiProfile Api;
         public bool Manual;
         public string ManualKey;
         public DateTime AddedAt;
@@ -92,15 +93,12 @@ namespace CodexAccountSwitcher
         {
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var tmp = path + ".tmp";
-            File.WriteAllBytes(tmp, data);
-            if (!File.Exists(path)) { File.Move(tmp, path); return; }
-            try { File.Replace(tmp, path, null); }
-            catch
-            {
-                try { File.Delete(path); } catch { }
-                File.Move(tmp, path);
-            }
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                File.WriteAllBytes(tmp, data);
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+            } finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }
     }
 
@@ -149,11 +147,9 @@ namespace CodexAccountSwitcher
         {
             try
             {
-                var json = Json.Serialize(Normalize(list));
-                var pfile = Path.Combine(Paths.ExeDir, "codex-accounts.json");
-                try { File.WriteAllText(pfile, json, new UTF8Encoding(false)); } catch { }
+                Paths.AtomicWrite(Path.Combine(Paths.ExeDir, "codex-accounts.json"), Json.Serialize(Normalize(list)));
             }
-            catch { }
+            catch (Exception ex) { throw new IOException("账号列表保存失败：" + ex.Message, ex); }
         }
     }
     internal sealed class AuthInfo
@@ -367,7 +363,7 @@ namespace CodexAccountSwitcher
                 int w = width;
                 e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
                 e.Graphics.DrawString("账号", f, b, 12, 7);
-                e.Graphics.DrawString("套餐", f, b, w - 330 + 4, 7);
+                e.Graphics.DrawString("类型", f, b, w - 330 + 4, 7);
                 e.Graphics.DrawString("状态", f, b, w - 246 + 4, 7);
                 e.Graphics.DrawString("备注", f, b, w - 110 + 4, 7);
             }
@@ -410,7 +406,8 @@ namespace CodexAccountSwitcher
         private readonly NotifyIcon tray;
         private readonly Icon appIcon;
         private readonly Button switchBtn;
-        private readonly TextBox quickBox;
+        private readonly Button editBtn, restoreBtn, historyBtn;
+        private readonly CheckBox unified = new CheckBox { Text="统一 Codex 会话历史", AutoSize=true, AutoCheck=false, Location=new Point(425,17), Anchor=AnchorStyles.Top | AnchorStyles.Right };
         private bool switching;
         private readonly bool silent;
         private bool applyingSelection;
@@ -430,7 +427,7 @@ namespace CodexAccountSwitcher
             Font = new Font("Microsoft YaHei UI", 9.5f);
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(620, 450);
-            MinimumSize = new Size(540, 390);
+            MinimumSize = new Size(638, 390);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(245, 246, 249);
             appIcon = MakeIcon();
@@ -445,10 +442,22 @@ namespace CodexAccountSwitcher
                 AutoSize = true
             };
             Controls.Add(title);
+            Controls.Add(unified);
+            unified.Click += (s,e) => {
+                if(HasCodexRunning()) { SetStatus("请完全退出 Codex 后再更改统一历史设置。",true); return; }
+                bool enable=!unified.Checked;
+                string notice=enable ? "开启后，官方账号与第三方 API 将使用同一个 custom 供应商标识。\n继续共享对话时，历史消息和代码可能发送到当前服务商。\n\n下一步可选择是否统一旧会话。仅开启此开关不会修改历史。" : "关闭后恢复独立供应商标识。共享模式创建的会话仍绑定 custom，可能需要重新开启才能继续。";
+                if(MessageBox.Show(this,notice,"统一 Codex 会话历史",MessageBoxButtons.OKCancel,MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)!=DialogResult.OK) return;
+                if(HasCodexRunning() || ApiConfig.Unified==enable) { RefreshList(); return; }
+                ApiConfig.SetUnified(enable);
+                RefreshList();
+                if(enable) OpenHistory();
+                else SetStatus("已关闭。需要还原旧会话的原绑定时，请点击「历史管理」→「恢复备份」。");
+            };
 
             var hint = new Label
             {
-                Text = "切换前请先完全退出 Codex（含托盘图标）。登录凭证仅保存在本机。",
+                Text = "切换前请退出 Codex。双击切换，选中后可编辑 API 或修改备注。",
                 ForeColor = TextMuted,
                 Font = new Font("Microsoft YaHei UI", 8.5f),
                 Location = new Point(20, 42),
@@ -467,11 +476,13 @@ namespace CodexAccountSwitcher
             importBtn.Click += (s, e) => OnImport();
             Controls.Add(importBtn);
 
-            var cleanBtn = MakeButton("清理已失效", 304, 68, 100);
-            cleanBtn.Click += (s, e) => OnCleanup();
-            Controls.Add(cleanBtn);
-
-            var refreshBtn = MakeButton("刷新", 412, 68, 76);
+            var apiBtn = MakeButton("＋ 添加 API", 304, 68, 106);
+            apiBtn.Click += (s,e) => EditApi(null);
+            Controls.Add(apiBtn);
+            restoreBtn = MakeButton("恢复原配置",418,68,100);
+            restoreBtn.Click += (s,e) => SwitchApi(null);
+            Controls.Add(restoreBtn);
+            var refreshBtn = MakeButton("刷新",526,68,74);
             refreshBtn.Click += (s, e) => RefreshList();
             Controls.Add(refreshBtn);
 
@@ -532,16 +543,6 @@ namespace CodexAccountSwitcher
             listPanel.Controls.Add(list);
             list.BringToFront();
 
-            quickBox = new TextBox
-            {
-                Location = new Point(20, 110),
-                Size = new Size(100, 24),
-                BorderStyle = BorderStyle.None,
-                BackColor = Color.White,
-                Visible = false
-            };
-            Controls.Add(quickBox);
-
             switchBtn = MakeButton("切换选中账号", 20, 380, 150);
             switchBtn.BackColor = Color.FromArgb(232, 241, 252);
             switchBtn.FlatAppearance.BorderColor = Accent;
@@ -550,10 +551,10 @@ namespace CodexAccountSwitcher
             switchBtn.Click += (s, e) => { var a = SelectedAccount; if (a != null) OnSwitch(a); };
             Controls.Add(switchBtn);
 
-            var renameBtn = MakeButton("修改备注", 178, 380, 94);
-            renameBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
-            renameBtn.Click += (s, e) => OnRename();
-            Controls.Add(renameBtn);
+            editBtn = MakeButton("修改备注", 178, 380, 94);
+            editBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            editBtn.Click += (s,e) => { if(SelectedAccount?.Api != null) EditApi(SelectedAccount.Api); else OnRename(); };
+            Controls.Add(editBtn);
 
             var delBtn = MakeButton("删除", 280, 380, 76);
             delBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
@@ -564,6 +565,10 @@ namespace CodexAccountSwitcher
             openBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
             openBtn.Click += (s, e) => { try { Process.Start("explorer.exe", Paths.ExeDir); } catch { } };
             Controls.Add(openBtn);
+            historyBtn=MakeButton("历史管理",498,380,102);
+            historyBtn.Anchor=AnchorStyles.Bottom | AnchorStyles.Left;
+            historyBtn.Click+=(s,e)=>OpenHistory();
+            Controls.Add(historyBtn);
 
             status = new Label
             {
@@ -577,6 +582,11 @@ namespace CodexAccountSwitcher
                 TextAlign = ContentAlignment.MiddleLeft
             };
             Controls.Add(status);
+
+            var helpBtn = MakeButton("帮助", 526, 12, 74);
+            helpBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            helpBtn.Click += (s, e) => { using (var dlg = new HelpDialog()) dlg.ShowDialog(this); };
+            Controls.Add(helpBtn);
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("显示主窗口", null, (s, e) => ShowMain());
@@ -704,6 +714,9 @@ namespace CodexAccountSwitcher
         private void UpdateButtons()
         {
             var has = SelectedAccount != null;
+            editBtn.Enabled = has;
+            editBtn.Text = SelectedAccount?.Api == null ? "修改备注" : "编辑 API";
+            switchBtn.Text = SelectedAccount?.Api == null ? "切换选中账号" : "启用选中 API";
             switchBtn.Enabled = has;
             switchBtn.BackColor = has ? Color.FromArgb(232, 241, 252) : Color.FromArgb(238, 239, 242);
             switchBtn.ForeColor = has ? Color.FromArgb(0, 95, 176) : Color.FromArgb(160, 164, 172);
@@ -751,6 +764,17 @@ namespace CodexAccountSwitcher
         private void RefreshList()
         {
             var accounts = Store.Clone(Store.Load());
+            var active = ApiConfig.Active;
+            unified.Checked=ApiConfig.Unified;
+            historyBtn.Text="历史管理";
+            if(unified.Checked) {
+                try {
+                    int pending=History.Inspect().Count(x=>x.Eligible);
+                    if(pending>0) historyBtn.Text="待统一 ("+pending+")";
+                } catch(Exception) { historyBtn.Text="检查历史"; }
+            }
+            restoreBtn.Text=unified.Checked?"切回官方":"恢复原配置";
+            restoreBtn.Enabled = active != "";
             var curInfo = File.Exists(Paths.AuthFile) ? AuthInfo.Parse(TryRead(Paths.AuthFile)) : null;
             var curKey = curInfo != null && !string.IsNullOrEmpty(curInfo.Raw) && string.IsNullOrEmpty(curInfo.Error) ? AccountKey(curInfo) : "";
             var curHash = curInfo != null && string.IsNullOrEmpty(curInfo.Error) ? curInfo.Fingerprint : "";
@@ -764,6 +788,7 @@ namespace CodexAccountSwitcher
                 var key = info != null ? AccountKey(info) : (a.ManualKey ?? "");
                 var isCurrent = !string.IsNullOrEmpty(curHash) && info != null && info.Fingerprint == curHash;
                 if (!isCurrent && !string.IsNullOrEmpty(curKey) && curKey == key) isCurrent = true;
+                isCurrent = isCurrent && active == "";
                 if (isCurrent) currentId = a.Id;
                 newRows.Add(new RowInfo
                 {
@@ -777,6 +802,17 @@ namespace CodexAccountSwitcher
                 });
             }
 
+            string apiStatus = active == "" ? null : "第三方 API（可恢复原配置）";
+            string error = null;
+            try {
+                foreach (var api in ApiProfile.Load()) {
+                    bool current = active == api.Id;
+                    var entry = new Account {Id = "api:" + api.Id, Api = api};
+                    if(current) { currentId=entry.Id; apiStatus=api.Name + " · " + api.Model; }
+                    newRows.Add(new RowInfo { Account=entry, Label=api.Name + "  /  " + api.Model, Plan="API", Note=api.Effort + (api.Vision?" · 识图":""), IsCurrent=current,
+                        Status=current ? (ApiConfig.Current(api)?"● 当前生效":"● 待重新启用") : "已保存" });
+                }
+            } catch(Exception) { error="API 列表无法解密或读取，请检查当前 Windows 用户和数据文件。"; }
             var keptId = selectedId;
             int want = -1;
             if (keptId != null)
@@ -818,7 +854,7 @@ namespace CodexAccountSwitcher
             UpdateButtons();
             var curLabel = curInfo != null && !string.IsNullOrEmpty(curInfo.Email) ? curInfo.Email
                 : (curInfo != null && !string.IsNullOrEmpty(curInfo.Plan) ? "(" + curInfo.Plan + ")" : "未登录");
-            SetStatus(string.Format("共 {0} 个账号 · Codex 当前：{1}", accounts.Count, File.Exists(Paths.AuthFile) ? curLabel : "未检测到 auth.json"));
+            SetStatus(error ?? string.Format("共 {0} 项 · 当前：{1}", newRows.Count, apiStatus ?? (File.Exists(Paths.AuthFile) ? curLabel : "未登录")),error!=null);
         }
         private string SecondsCurrent;
 
@@ -942,7 +978,15 @@ namespace CodexAccountSwitcher
         }
 
         private void OnDelete()
-        {            var a = SelectedAccount;
+        {
+            var a = SelectedAccount;
+            if (a?.Api != null) {
+                if (ApiConfig.Active == a.Api.Id) { SetStatus("请先恢复原配置或启用其他账号，再删除当前 API。",true); return; }
+                if (MessageBox.Show(this,"删除 API「"+a.Api.Name+"」？","删除 API",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes) {
+                    var profiles=ApiProfile.Load(); profiles.RemoveAll(x=>x.Id==a.Api.Id); ApiProfile.Save(profiles); RefreshList();
+                }
+                return;
+            }
             if (a == null) { SetStatus("请先选中一个账号", true); return; }
             var label = Label(a);
             var extra = a.Manual ? "" : "\n\n注意：删除的是已保存的登录凭证快照，之后需要重新登录或重新导入。";
@@ -955,19 +999,38 @@ namespace CodexAccountSwitcher
             SetStatus("已删除 " + label);
         }
 
-        private void OnCleanup()
+        private void OpenHistory()
         {
-            var accounts = Store.Load();
-            var curInfo = File.Exists(Paths.AuthFile) ? AuthInfo.Parse(TryRead(Paths.AuthFile)) : null;
-            var curKey = curInfo != null && string.IsNullOrEmpty(curInfo.Error) ? AccountKey(curInfo) : "";
-            var removed = accounts.Where(a => a.Manual && a.ManualKey != curKey).ToList();
-            if (removed.Count == 0) { SetStatus("没有可清理的失效记录"); return; }
-            if (MessageBox.Show(this, "将移除 " + removed.Count + " 条仅手动记录（没有保存登录凭证）：\n\n" + string.Join("\n", removed.Take(10).Select(a => "· " + Label(a))), "清理已失效", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                return;
-            accounts.RemoveAll(a => a.Manual && a.ManualKey != curKey);
-            Store.Save(accounts);
+            if(switching) return;
+            switching=true;
+            try { using(var dlg=new HistoryDialog(HasCodexRunning)) dlg.ShowDialog(this); }
+            catch(Exception ex) { MessageBox.Show(this,ex.Message,"历史管理",MessageBoxButtons.OK,MessageBoxIcon.Warning); }
+            finally { switching=false; RefreshList(); }
+        }
+
+        private void EditApi(ApiProfile old)
+        {
+            using (var editor = new ApiEditor(old)) {
+                if(editor.ShowDialog(this)!=DialogResult.OK) return;
+                var p=editor.Result;
+                var all=ApiProfile.Load();
+                var index=all.FindIndex(x=>x.Id==p.Id);
+                if(index<0) all.Add(p); else all[index]=p;
+                ApiProfile.Save(all);
+                selectedId="api:"+p.Id;
+                RefreshList();
+                SetStatus("已保存「"+p.Name+"」，点击“启用选中 API”应用设置。");
+            }
+        }
+
+        private void SwitchApi(ApiProfile p)
+        {
+            if(HasCodexRunning()) { SetStatus("请完全退出 Codex 后再切换。",true); return; }
+            if(p!=null && MessageBox.Show(this,"将模型请求和附带的上下文发送到：\n"+p.Url+"\n模型："+p.Model+"\n仅在信任该服务时继续。","启用第三方 API",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return;
+            ApiConfig.Apply(p);
+            selectedId=p==null?null:"api:"+p.Id;
             RefreshList();
-            SetStatus("已清理 " + removed.Count + " 条失效记录");
+            SetStatus((p==null?(unified.Checked?"已切回官方":"已恢复原配置"):"已启用 "+p.Name+" · "+p.Model)+(unified.Checked?"，重启后可继续共享对话。":"，请重新打开 Codex 并新建对话。"));
         }
 
         private void OnSwitch(Account account)
@@ -975,6 +1038,7 @@ namespace CodexAccountSwitcher
             if (account == null) { SetStatus("请先选中一个账号", true); return; }
             if (switching) return;
 
+            if (account.Api != null) { SwitchApi(account.Api); return; }
             if (account.Manual)
             {
                 MessageBox.Show(this, "该条目没有保存登录凭证（保存时本机没有登录 Codex，只记录了账号信息）。\n\n请先在 Codex 中登录该账号，再点「保存当前账号」，或使用「导入 auth.json」。", "无法切换", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -993,8 +1057,9 @@ namespace CodexAccountSwitcher
             }
 
             var cur = File.Exists(Paths.AuthFile) ? AuthInfo.Parse(TryRead(Paths.AuthFile)) : null;
-            if (cur != null && string.IsNullOrEmpty(cur.Error) && cur.Fingerprint == info.Fingerprint)
+            if (cur != null && string.IsNullOrEmpty(cur.Error) && AccountKey(cur) != "" && AccountKey(cur) == AccountKey(info))
             {
+                if (ApiConfig.Active != "") { SwitchApi(null); return; }
                 SetStatus("当前已经是 " + Label(account));
                 new Toast("当前已经是 " + Label(account)).Show();
                 return;
@@ -1012,7 +1077,7 @@ namespace CodexAccountSwitcher
 
                 if (cur != null && !string.IsNullOrEmpty(cur.Raw) && string.IsNullOrEmpty(cur.Error) && (currentKey != "" || currentEmail != ""))
                 {
-                    var same = accounts.FirstOrDefault(a => !a.Manual && ((currentKey != "" && AccountKey(AuthInfo.Parse(a.AuthJson ?? "")) == currentKey) || (!string.IsNullOrEmpty(currentEmail) && !string.IsNullOrEmpty(a.Email) && a.Email == currentEmail)));
+                    var same = accounts.FirstOrDefault(a => !a.Manual && currentKey != "" && AccountKey(AuthInfo.Parse(a.AuthJson ?? "")) == currentKey);
                     if (same == null)
                         same = accounts.FirstOrDefault(a => a.Manual && currentKey != "" && a.ManualKey == currentKey);
                     if (same == null)
@@ -1039,11 +1104,9 @@ namespace CodexAccountSwitcher
                     savedCurrent = true;
                 }
 
-                var lockPath = Paths.AuthFile + ".lock";
-                try { if (File.Exists(lockPath)) File.Delete(lockPath); } catch { }
-
-                Paths.AtomicWrite(Paths.AuthFile, account.AuthJson);
                 if (savedCurrent) Store.Save(accounts);
+                ApiConfig.Apply(null);
+                Paths.AtomicWrite(Paths.AuthFile, account.AuthJson);
 
                 var msg = "已切换到 " + Label(account) + notify;
                 RefreshList();
@@ -1075,16 +1138,8 @@ namespace CodexAccountSwitcher
                     try
                     {
                         var n = p.ProcessName ?? "";
-                        if (n.Equals("codex", StringComparison.OrdinalIgnoreCase) || n.Equals("Codex", StringComparison.OrdinalIgnoreCase))
+                        if (n.Equals("codex", StringComparison.OrdinalIgnoreCase) || n.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase))
                             return true;
-                        try
-                        {
-                            var fn = p.MainModule != null ? p.MainModule.FileName : "";
-                            if (!string.IsNullOrEmpty(fn) && fn.IndexOf("codex", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                                (fn.EndsWith("\\Codex.exe", StringComparison.OrdinalIgnoreCase) || fn.EndsWith("\\codex.exe", StringComparison.OrdinalIgnoreCase)))
-                                return true;
-                        }
-                        catch { }
                     }
                     catch { }
                     finally { try { p.Dispose(); } catch { } }
@@ -1121,6 +1176,7 @@ namespace CodexAccountSwitcher
                 }
                 catch { }
             };
+            Application.ThreadException += (s,e) => MessageBox.Show("操作失败："+e.Exception.Message,"Codex 账号切换",MessageBoxButtons.OK,MessageBoxIcon.Warning);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -1424,40 +1480,3 @@ namespace CodexAccountSwitcher
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
