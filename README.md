@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6.svg)
-![Size: ~70 KB](https://img.shields.io/badge/Size-~70%20KB-success.svg)
+![Size: ~95 KB](https://img.shields.io/badge/Size-~95%20KB-success.svg)
 
 A tiny, portable, single-file Windows GUI for switching between multiple **OpenAI Codex** accounts (CLI / Codex Desktop / IDE extension) without logging out and back in every time.
 
@@ -23,7 +23,7 @@ A tiny, portable, single-file Windows GUI for switching between multiple **OpenA
 - **Safety guard** — refuses to switch while Codex is running, so it cannot corrupt the login state
 - **Tray resident** — closing the window minimizes to the system tray instead of exiting
 - **Copy a single directory** — accounts are stored next to the exe (`codex-accounts.json`, plain JSON), so you can carry the whole thing on a USB stick
-- **Portable** — single ~70 KB exe, no installer, no .NET runtime download (uses the built-in .NET Framework 4.x, Windows 7+)
+- **Portable** — single ~95 KB exe, no installer, no .NET runtime download (uses the built-in .NET Framework 4.x, Windows 7+)
 
 ### Usage
 
@@ -32,6 +32,14 @@ A tiny, portable, single-file Windows GUI for switching between multiple **OpenA
 3. From now on: quit Codex → select the account → click **切换选中账号** (or double-click the row)
 
 > Snapshots are keyed by ChatGPT account ID (`chatgpt_account_id`), so the same email in two workspaces is treated as two accounts.
+
+### Third-party APIs
+
+Use **添加 API** with a trusted Responses-compatible base URL (including `/v1` if required). Focusing the model field after changing the endpoint or key requests `GET /models`; manual IDs also work. Set context in tokens, image input and reasoning effort. Defaults follow GPT-6.3-Astra (low); choose 不发送 to omit the effort. **编辑 API** edits the selected profile. Quit Codex, enable the profile and start a new thread. **恢复原配置** restores previous settings. API mode leaves login files alone. It uses `model_catalog_json` and a managed section in `config.toml`; avoid editing that section. The profile file `api-profiles.dat` uses Windows current-user encryption, but the active key is present in plaintext in Codex configuration. Never share that configuration. Chat Completions-only services need a separate adapter.
+
+### Unified Codex history
+
+Quit Codex and check **统一 Codex 会话历史**. In this mode official login and third-party profiles use the same `custom` provider ID. Create a thread once in this mode; when you change providers, restart Codex and resume that thread. Only use trusted providers: resumed content may be sent to them. Enabling the switch alone does not migrate any threads. In **历史管理 / 待统一**, select official (`openai`) and/or previous switcher (`cas_*`) sessions and confirm **立即统一历史**. Startup checks for new candidates without writing. Requires Windows 10/11 with `winsqlite3.dll`, a standard `state_5.sqlite` and local, unarchived JSONL sessions. Only the provider field in the index and session header is changed. Private original files and provider records are kept in `$CODEX_HOME/cas-history-backups` (do not share). **恢复备份** restores the original bindings for eligible backed-up sessions without removing newer messages. Disable shared routing and reselect the corresponding provider to resume restored sessions. Threads created as `custom` are never reassigned by restore. [CC Switch attribution](THIRD-PARTY-NOTICES.md).
 
 ### Notes
 
@@ -48,10 +56,12 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /resource:src\app.ico,CodexAccountSwitcher.app.ico ^
     /out:CodexAccountSwitcher.exe ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
-    src\Program.cs
+    /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
+    /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
+    src\Program.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs
 ```
 
-`csc.exe` ships with .NET Framework 4.x (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`) or Visual Studio Build Tools. To regenerate the icon from `src\IconGen.cs`:
+Use Visual Studio 2022 Developer Command Prompt (Roslyn). Regenerate the icon:
 
 ```bat
 csc /nologo /target:exe /r:System.Drawing.dll /out:IconGen.exe src\IconGen.cs
@@ -75,7 +85,7 @@ IconGen.exe .
 - **防误操作** — 检测到 Codex 正在运行会阻止切换，避免写坏登录态
 - **托盘常驻** — 关闭窗口只缩到系统托盘，不退出
 - **整个文件夹拷走** — 账号存在 exe 同目录的 `codex-accounts.json`（明文 JSON），U 盘带走即用
-- **免安装** — 单文件约 70 KB，无需安装、无需下载运行时（用系统自带的 .NET Framework 4.x，Win7+ 可用）
+- **免安装** — 单文件约 95 KB，无需安装、无需下载运行时（用系统自带的 .NET Framework 4.x，Win7+ 可用）
 
 ### 使用
 
@@ -84,6 +94,20 @@ IconGen.exe .
 3. 以后切号：先退出 Codex → 选中账号 → 点 **切换选中账号**（或双击该行）
 
 > 快照按 ChatGPT 账号 ID（`chatgpt_account_id`）区分，所以同一邮箱的两个工作区算两个账号。
+
+### 第三方 API
+
+点「添加 API」，填写可信的 Responses 兼容地址（按服务商要求包含 `/v1`）和密钥。修改地址或密钥后进入模型框会自动请求 `GET /models`，也可手填。上下文单位为 tokens；识图和推理档位需要服务商支持，默认参照 GPT-6.3-Astra 的 low，不支持时选「不发送」。选中条目点「编辑 API」，保存后需重新启用。完全退出 Codex 后切换，重启并新建对话。点「恢复原配置」可以退出 API 模式。仅支持 Chat Completions 的服务需另行适配。
+
+API 模式不替换登录文件，使用 `model_catalog_json` 和 `config.toml` 的托管区，请勿手动修改该区。`api-profiles.dat` 由 Windows 当前用户加密，启用时密钥会以明文写入 Codex 配置，切勿分享配置。
+
+### 统一 Codex 会话历史
+
+完全退出 Codex，勾选「统一 Codex 会话历史」。官方和第三方均使用 `custom` 标识。在此模式下新建一次会话，以后切换 API 或点「切回官方」后重启 Codex，即可继续这条共享会话。历史上下文可能随请求发送给当前提供商，只选可信服务。
+
+仅开启开关不会改动旧对话。点「历史管理 / 待统一」，选择已有官方会话（`openai`）或本工具以前创建的 API 会话（`cas_*`），确认「立即统一历史」。以后启动只检查未统一的会话，不自动迁移。支持 Windows 10/11 系统 SQLite、标准 `state_5.sqlite` 和未归档的本地 JSONL。只更新索引及会话头中的供应商标识。原文件和原标识保存在 `$CODEX_HOME/cas-history-backups`，备份含聊天内容，切勿外传。
+
+「恢复备份」按备份记录还原符合条件的会话绑定，保留新增消息，不影响原本为 `custom` 的会话。恢复后请关闭共享开关并选择对应原供应商。[CC Switch 来源及许可](THIRD-PARTY-NOTICES.md)。
 
 ### 注意
 
@@ -100,10 +124,12 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /resource:src\app.ico,CodexAccountSwitcher.app.ico ^
     /out:CodexAccountSwitcher.exe ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
-    src\Program.cs
+    /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
+    /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
+    src\Program.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs
 ```
 
-`csc.exe` 可用 .NET Framework 4.x 自带的（`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`）或 Visual Studio Build Tools。重新生成图标：
+请使用 Visual Studio 2022 开发者命令提示符（Roslyn）。重新生成图标：
 
 ```bat
 csc /nologo /target:exe /r:System.Drawing.dll /out:IconGen.exe src\IconGen.cs
@@ -113,3 +139,9 @@ IconGen.exe .
 ### 开源协议
 
 [MIT](LICENSE)
+
+### 帮助（内置使用说明）
+
+主窗口右上方新增 **「帮助」** 按钮，点击即可打开内置的《详细使用说明》。说明内容覆盖：快速开始、主界面按钮、多账号切换、第三方 API 配置、统一历史会话、历史备份恢复、常见问题与注意事项。
+
+源码中说明文本位于 `src/Help.cs`，同时提供独立的 `docs/使用说明.md` 文档供查看。

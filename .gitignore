@@ -11,6 +11,9 @@
 codex-accounts.json
 accounts.json
 auth.json
+api-profiles.dat
+config.toml
+*.tmp
 
 # OS
 Thumbs.db
