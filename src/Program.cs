@@ -11,7 +11,7 @@ using System.Windows.Forms;
 
 namespace CodexAccountSwitcher
 {
-    internal struct RowInfo
+    internal sealed class RowInfo
     {
         public Account Account;
         public string Label;
@@ -20,6 +20,9 @@ namespace CodexAccountSwitcher
         public string Note;
         public bool IsCurrent;
         public bool IsManual;
+        public Quota Usage;
+        public long NextCheck;
+        public bool Checking;
     }
 
     internal static class Native
@@ -155,6 +158,7 @@ namespace CodexAccountSwitcher
     internal sealed class AuthInfo
     {
         public string Email = "", Plan = "", AccountId = "", Raw = "", Error = "";
+        internal string AccessToken;
 
         public string Fingerprint
         {
@@ -184,6 +188,7 @@ namespace CodexAccountSwitcher
             if (root.TryGetValue("tokens", out tokensObj) && tokensObj is Dictionary<string, object>)
             {
                 var tokens = (Dictionary<string, object>)tokensObj;
+                if (tokens.TryGetValue("access_token", out var access)) r.AccessToken = access as string;
                 object idObj;
                 if (tokens.TryGetValue("id_token", out idObj) && idObj is string)
                 {
@@ -202,6 +207,8 @@ namespace CodexAccountSwitcher
                         }
                     }
                 }
+                if (string.IsNullOrEmpty(r.AccountId) && tokens.TryGetValue("account_id", out var id))
+                    r.AccountId = id as string ?? "";
                 return r;
             }
 
@@ -292,81 +299,79 @@ namespace CodexAccountSwitcher
         }
     }
 
-    internal sealed class ListBoxControl : ListBox
+    internal sealed class AccountGrid : DataGridView
     {
-        public List<RowInfo> RowsInfo = new List<RowInfo>();
+        static readonly Color Green = Color.FromArgb(0, 111, 75);
+        static readonly Color Muted = Color.FromArgb(89, 100, 118);
+        static readonly Color Red = Color.FromArgb(183, 43, 43);
+        static readonly Color Amber = Color.FromArgb(160, 91, 12);
 
-        public ListBoxControl()
+        public AccountGrid()
         {
-            DrawMode = DrawMode.OwnerDrawFixed;
-            ItemHeight = 30;
-            BorderStyle = BorderStyle.None;
-            IntegralHeight = false;
+            DoubleBuffered = true;
+            ReadOnly = true;
+            AllowUserToAddRows = AllowUserToDeleteRows = AllowUserToResizeRows = false;
+            RowHeadersVisible = MultiSelect = EnableHeadersVisualStyles = false;
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            BackgroundColor = Color.White;
+            GridColor = Color.FromArgb(229, 234, 241);
+            BorderStyle = BorderStyle.FixedSingle;
+            CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+            ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+            ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            ColumnHeadersHeight = 36;
+            RowTemplate.Height = 42;
+            DefaultCellStyle = new DataGridViewCellStyle {
+                ForeColor = Muted, SelectionForeColor = Muted, SelectionBackColor = Color.FromArgb(228, 241, 255),
+                Padding = new Padding(8, 0, 0, 0), WrapMode = DataGridViewTriState.False
+            };
+            ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle {
+                BackColor = Color.FromArgb(235, 240, 247), ForeColor = Color.FromArgb(56, 72, 93),
+                Alignment = DataGridViewContentAlignment.MiddleLeft, Padding = DefaultCellStyle.Padding,
+                WrapMode = DataGridViewTriState.False, Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold)
+            };
+            AddColumn("account", "账号", 280, 145);
+            AddColumn("plan", "类型", 90, 64);
+            AddColumn("status", "状态", 123, 97);
+            AddColumn("availability", "当前可用", 127, 100);
+            AddColumn("countdown", "重置倒计时", 144, 120);
+            AddColumn("balance", "额度已清零", 143, 119);
+            AddColumn("note", "备注", 143, 85);
+            Columns["countdown"].ToolTipText = "受限时显示预计恢复倒计时，可用时显示下次重置倒计时";
+            Columns["balance"].ToolTipText = "显示套餐额度。多个周期取剩余比例最低的一项";
         }
 
-        protected override void OnDrawItem(DrawItemEventArgs e)
+        private void AddColumn(string name, string title, int weight, int minimum)
         {
-            var g = e.Graphics;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            var row = e.Bounds;
-            var selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            using (var b = new SolidBrush(selected ? Color.FromArgb(232, 242, 253) : Color.White)) g.FillRectangle(b, row);
-            using (var pen = new Pen(Color.FromArgb(236, 238, 242))) g.DrawLine(pen, row.Left + 10, row.Bottom - 1, row.Right - 10, row.Bottom - 1);
-
-            var info = e.Index >= 0 && e.Index < RowsInfo.Count ? RowsInfo[e.Index] : default(RowInfo);
-            if (info.Account == null) return;
-
-            int left = row.Left + 12, w = row.Width - 18;
-            var emailRect = new Rectangle(left, row.Top + 5, w - 330, 20);
-            var planRect = new Rectangle(left + w - 330, row.Top + 5, 76, 20);
-            var statusRect = new Rectangle(left + w - 246, row.Top + 5, 130, 20);
-            var noteRect = new Rectangle(left + w - 110, row.Top + 5, 106, 20);
-            using (var emailFont = new Font("Microsoft YaHei UI", 9.5f, info.IsCurrent ? FontStyle.Bold : FontStyle.Regular))
-            using (var smallFont = new Font("Microsoft YaHei UI", 8.5f))
-            using (var fmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap, LineAlignment = StringAlignment.Center })
-            using (var fmtCenter = new StringFormat { LineAlignment = StringAlignment.Center })
-            {
-                var emailColor = info.IsCurrent ? Color.FromArgb(0, 105, 60) : (info.IsManual ? Color.FromArgb(176, 104, 24) : Color.FromArgb(28, 32, 40));
-                if (string.IsNullOrEmpty(info.Label)) emailColor = Color.FromArgb(150, 155, 165);
-                using (var b = new SolidBrush(emailColor)) g.DrawString(info.Label ?? "", emailFont, b, emailRect, fmt);
-                using (var b = new SolidBrush(Color.FromArgb(90, 96, 108))) g.DrawString(info.Plan ?? "", smallFont, b, planRect, fmtCenter);
-                var statusColor = info.IsCurrent ? Color.FromArgb(0, 105, 60) : (info.IsManual ? Color.FromArgb(176, 104, 24) : Color.FromArgb(120, 126, 136));
-                using (var b = new SolidBrush(statusColor)) g.DrawString(info.Status ?? "", smallFont, b, statusRect, fmtCenter);
-                using (var b = new SolidBrush(Color.FromArgb(100, 106, 118))) g.DrawString(info.Note ?? "", smallFont, b, noteRect, fmt);
-            }
+            Columns.Add(new DataGridViewTextBoxColumn { Name = name, HeaderText = title, FillWeight = weight,
+                MinimumWidth = minimum, SortMode = DataGridViewColumnSortMode.NotSortable });
         }
-    }
 
-    internal sealed class ModernRow
-    {
-        public readonly string Label, Plan, Status, Note;
-        public readonly bool IsCurrent, IsManual;
-        public ModernRow(RowInfo r) { Label = r.Label; Plan = r.Plan; Status = r.Status; Note = r.Note; IsCurrent = r.IsCurrent; IsManual = r.IsManual; }
-    }
-    internal sealed class HeaderedLabel : Control
-    {
-        public HeaderedLabel()
+        static void Tint(DataGridViewCell cell, Color color)
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = Color.FromArgb(243, 245, 248);
-            Height = 28;
-            width = 578;
+            cell.Style.ForeColor = cell.Style.SelectionForeColor = color;
         }
-        private int width = 578;
-        protected override void OnResize(EventArgs e) { base.OnResize(e); width = Width; Invalidate(); }
-        protected override void OnPaint(PaintEventArgs e)
+
+        public void AddAccount(RowInfo info)
         {
-            using (var b = new SolidBrush(Color.FromArgb(243, 245, 248))) e.Graphics.FillRectangle(b, ClientRectangle);
-            using (var f = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold))
-            using (var b = new SolidBrush(Color.FromArgb(90, 96, 108)))
-            {
-                int w = width;
-                e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                e.Graphics.DrawString("账号", f, b, 12, 7);
-                e.Graphics.DrawString("类型", f, b, w - 330 + 4, 7);
-                e.Graphics.DrawString("状态", f, b, w - 246 + 4, 7);
-                e.Graphics.DrawString("备注", f, b, w - 110 + 4, 7);
-            }
+            int index = Rows.Add(info.Label, info.Plan, info.Status, null, null, null, info.Note);
+            var cells = Rows[index].Cells;
+            Tint(cells["account"], info.IsCurrent ? Green : Color.FromArgb(28, 40, 56));
+            Tint(cells["status"], info.IsCurrent ? Green : info.IsManual ? Amber : Muted);
+        }
+
+        public void ShowUsage(int index, Quota usage, long now)
+        {
+            var cells = Rows[index].Cells;
+            cells["availability"].Value = usage.Availability;
+            cells["countdown"].Value = usage.Countdown(now);
+            cells["balance"].Value = usage.Balance;
+            var color = usage.Usable == true ? Green : usage.Usable == false ? Red : Muted;
+            Tint(cells["availability"], color);
+            Tint(cells["balance"], usage.Usable == false ? Red : Muted);
+            Tint(cells["countdown"], usage.Usable == false ? Amber : Muted);
+            foreach (string key in new[] { "availability", "countdown", "balance" }) cells[key].ToolTipText = usage.Detail;
         }
     }
 
@@ -399,35 +404,38 @@ namespace CodexAccountSwitcher
 
     internal sealed class MainForm : Form
     {
-        private readonly ListBoxControl list;
-        private HeaderedLabel HeaderLabel;
+        private readonly AccountGrid list;
+        private readonly System.Net.Http.HttpClient quotaClient;
+        private readonly CheckBox online = new CheckBox { Text = "在线查询额度", AutoSize = true };
+        private readonly System.Windows.Forms.Timer quotaTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        private CancellationTokenSource queries;
 
         private readonly Label status;
         private readonly NotifyIcon tray;
         private readonly Icon appIcon;
         private readonly Button switchBtn;
         private readonly Button editBtn, restoreBtn, historyBtn;
-        private readonly CheckBox unified = new CheckBox { Text="统一 Codex 会话历史", AutoSize=true, AutoCheck=false, Location=new Point(425,17), Anchor=AnchorStyles.Top | AnchorStyles.Right };
+        private readonly CheckBox unified = new CheckBox { Text="统一 Codex 会话历史", AutoSize=true, AutoCheck=false, Anchor=AnchorStyles.Top | AnchorStyles.Right };
         private bool switching;
         private readonly bool silent;
         private bool applyingSelection;
         private List<RowInfo> rows = new List<RowInfo>();
-        private List<RowInfo> listData = new List<RowInfo>();
         private string selectedId;
 
         private static readonly Color Accent = Color.FromArgb(0, 120, 212);
         private static readonly Color TextMain = Color.FromArgb(28, 32, 40);
         private static readonly Color TextMuted = Color.FromArgb(108, 114, 124);
 
-        public MainForm(bool startHidden, bool silent)
+        public MainForm(bool startHidden, bool silent, System.Net.Http.HttpClient quotaClient = null)
         {
             this.silent = silent;
+            this.quotaClient = quotaClient;
 
             Text = "Codex 账号切换";
             Font = new Font("Microsoft YaHei UI", 9.5f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(620, 450);
-            MinimumSize = new Size(638, 390);
+            ClientSize = new Size(1100, 640);
+            MinimumSize = new Size(910, 480);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(245, 246, 249);
             appIcon = MakeIcon();
@@ -442,6 +450,7 @@ namespace CodexAccountSwitcher
                 AutoSize = true
             };
             Controls.Add(title);
+            unified.Location = new Point(ClientSize.Width - 275, 17);
             Controls.Add(unified);
             unified.Click += (s,e) => {
                 if(HasCodexRunning()) { SetStatus("请完全退出 Codex 后再更改统一历史设置。",true); return; }
@@ -457,7 +466,7 @@ namespace CodexAccountSwitcher
 
             var hint = new Label
             {
-                Text = "切换前请退出 Codex。双击切换，选中后可编辑 API 或修改备注。",
+                Text = "双击账号即可切换，切换前请完全退出 Codex。悬停在额度上可查看各周期用量和重置时间。",
                 ForeColor = TextMuted,
                 Font = new Font("Microsoft YaHei UI", 8.5f),
                 Location = new Point(20, 42),
@@ -482,54 +491,31 @@ namespace CodexAccountSwitcher
             restoreBtn = MakeButton("恢复原配置",418,68,100);
             restoreBtn.Click += (s,e) => SwitchApi(null);
             Controls.Add(restoreBtn);
-            var refreshBtn = MakeButton("刷新",526,68,74);
+            online.Location = new Point(ClientSize.Width - 218, 74);
+            online.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            online.CheckedChanged += (s, e) => RestartQueries();
+            Controls.Add(online);
+            var refreshBtn = MakeButton("刷新", ClientSize.Width - 94, 68, 74);
+            refreshBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             refreshBtn.Click += (s, e) => RefreshList();
             Controls.Add(refreshBtn);
 
-            // 列表外框（模拟卡片）
-            var listPanel = new Panel
+            list = new AccountGrid
             {
-                Location = new Point(20, 110),
-                Size = new Size(580, 250),
+                Location = new Point(20, 114),
+                Size = new Size(ClientSize.Width - 40, ClientSize.Height - 202),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
-                BackColor = Color.White
+                Font = new Font("Microsoft YaHei UI", 9.5f)
             };
-            listPanel.Paint += (s, e) =>
-            {
-                using (var pen = new Pen(Color.FromArgb(220, 224, 230))) e.Graphics.DrawRectangle(pen, 0, 0, listPanel.Width - 1, listPanel.Height - 1);
-            };
-            Controls.Add(listPanel);
-
-            // 表头
-            var headered = new HeaderedLabel
-            {
-                Location = new Point(1, 1),
-                Size = new Size(578, 28),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-            };
-            HeaderLabel = headered;
-            listPanel.Controls.Add(headered);
-
-            list = new ListBoxControl
-            {
-                Location = new Point(1, 29),
-                Size = new Size(578, 220),
-                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
-                Font = new Font("Microsoft YaHei UI", 9f)
-            };
-            list.SelectedIndexChanged += (s, e) =>
+            list.CurrentCellChanged += (s, e) =>
             {
                 if (applyingSelection) return;
-                if (list.SelectedIndex >= 0 && list.SelectedIndex < rows.Count)
-                {
-                    selectedId = rows[list.SelectedIndex].Account.Id;
-                }
+                selectedId = SelectedAccount?.Id;
                 UpdateButtons();
             };
-            list.DoubleClick += (s, e) =>
+            list.CellMouseDoubleClick += (s, e) =>
             {
-                var a = SelectedAccount;
-                if (a != null) OnSwitch(a);
+                if (e.Button == MouseButtons.Left && e.RowIndex >= 0) OnSwitch(rows[e.RowIndex].Account);
             };
             list.KeyDown += (s, e) =>
             {
@@ -538,12 +524,13 @@ namespace CodexAccountSwitcher
                     var a = SelectedAccount;
                     if (a != null) OnSwitch(a);
                     e.Handled = true;
+                    e.SuppressKeyPress = true;
                 }
             };
-            listPanel.Controls.Add(list);
-            list.BringToFront();
+            Controls.Add(list);
 
-            switchBtn = MakeButton("切换选中账号", 20, 380, 150);
+            int actionsY = ClientSize.Height - 72;
+            switchBtn = MakeButton("切换选中账号", 20, actionsY, 150);
             switchBtn.BackColor = Color.FromArgb(232, 241, 252);
             switchBtn.FlatAppearance.BorderColor = Accent;
             switchBtn.ForeColor = Color.FromArgb(0, 95, 176);
@@ -551,30 +538,30 @@ namespace CodexAccountSwitcher
             switchBtn.Click += (s, e) => { var a = SelectedAccount; if (a != null) OnSwitch(a); };
             Controls.Add(switchBtn);
 
-            editBtn = MakeButton("修改备注", 178, 380, 94);
+            editBtn = MakeButton("修改备注", 178, actionsY, 94);
             editBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
             editBtn.Click += (s,e) => { if(SelectedAccount?.Api != null) EditApi(SelectedAccount.Api); else OnRename(); };
             Controls.Add(editBtn);
 
-            var delBtn = MakeButton("删除", 280, 380, 76);
+            var delBtn = MakeButton("删除", 280, actionsY, 76);
             delBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
             delBtn.Click += (s, e) => OnDelete();
             Controls.Add(delBtn);
 
-            var openBtn = MakeButton("打开数据目录", 370, 380, 120);
-            openBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            var openBtn = MakeButton("打开数据目录", ClientSize.Width - 250, actionsY, 120);
+            openBtn.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             openBtn.Click += (s, e) => { try { Process.Start("explorer.exe", Paths.ExeDir); } catch { } };
             Controls.Add(openBtn);
-            historyBtn=MakeButton("历史管理",498,380,102);
-            historyBtn.Anchor=AnchorStyles.Bottom | AnchorStyles.Left;
+            historyBtn=MakeButton("历史管理",ClientSize.Width - 122,actionsY,102);
+            historyBtn.Anchor=AnchorStyles.Bottom | AnchorStyles.Right;
             historyBtn.Click+=(s,e)=>OpenHistory();
             Controls.Add(historyBtn);
 
             status = new Label
             {
                 AutoSize = false,
-                Location = new Point(20, 420),
-                Size = new Size(580, 22),
+                Location = new Point(20, ClientSize.Height - 32),
+                Size = new Size(ClientSize.Width - 40, 22),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
                 ForeColor = TextMuted,
                 Font = new Font("Microsoft YaHei UI", 8.5f),
@@ -583,7 +570,7 @@ namespace CodexAccountSwitcher
             };
             Controls.Add(status);
 
-            var helpBtn = MakeButton("帮助", 526, 12, 74);
+            var helpBtn = MakeButton("帮助", ClientSize.Width - 94, 12, 74);
             helpBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             helpBtn.Click += (s, e) => { using (var dlg = new HelpDialog()) dlg.ShowDialog(this); };
             Controls.Add(helpBtn);
@@ -596,6 +583,10 @@ namespace CodexAccountSwitcher
             tray = new NotifyIcon { Icon = appIcon, Text = "Codex 账号切换", ContextMenuStrip = menu, Visible = true };
             tray.DoubleClick += (s, e) => ShowMain();
 
+            quotaTimer.Tick += (s,e) => UpdateQuotas();
+            VisibleChanged += (s,e) => RestartQueries();
+            Resize += (s,e) => { if (quotaTimer.Enabled != CanQuery) RestartQueries(); };
+            Disposed += (s,e) => { queries?.Cancel(); queries?.Dispose(); quotaTimer.Dispose(); };
             RefreshList();
 
             if (startHidden)
@@ -611,24 +602,17 @@ namespace CodexAccountSwitcher
         {
             get
             {
-                var si = list.SelectedIndex;
-                if (si < 0 || si >= listData.Count) return null;
-                return listData[si].Account;
+                var si = list.CurrentCell?.RowIndex ?? -1;
+                return si >= 0 && si < rows.Count ? rows[si].Account : null;
             }
         }
-        private int FindRowIndex(string id)
-        {
-            for (int i = 0; i < rows.Count; i++) if (rows[i].Account.Id == id) return i;
-            return -1;
-        }
-
         private void ShowMain()
         {
+            RefreshList();
             if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
             BringToFront();
-            RefreshList();
         }
 
         private void ExitApp()
@@ -825,38 +809,97 @@ namespace CodexAccountSwitcher
             }
             if (want < 0 && newRows.Count > 0) want = 0;
 
-            var listItems = new List<string>();
-            for (int i = 0; i < newRows.Count; i++)
-            {
-                var rr = newRows[i];
-                listItems.Add((rr.Label ?? "") + "\n" + (rr.Plan ?? "") + "\n" + (rr.Status ?? "") + "\n" + (rr.Note ?? ""));
-            }
-
             rows = newRows;
-            listData = new List<RowInfo>(newRows);
-            list.RowsInfo = listData;
             try
             {
                 applyingSelection = true;
-                list.BeginUpdate();
-                list.Items.Clear();
-                foreach (var s in listItems) list.Items.Add(s);
-                list.SelectedIndex = (want >= 0 && want < newRows.Count) ? want : -1;
-                list.EndUpdate();
+                list.SuspendLayout();
+                list.Rows.Clear();
+                foreach (var item in rows) list.AddAccount(item);
+                if (want >= 0) list.CurrentCell = list.Rows[want].Cells[0];
             }
             finally
             {
+                list.ResumeLayout();
                 applyingSelection = false;
             }
-            selectedId = list.SelectedIndex >= 0 && list.SelectedIndex < listData.Count && listData[list.SelectedIndex].Account != null
-                ? listData[list.SelectedIndex].Account.Id : null;
-            SecondsCurrent = currentId;
+            selectedId = SelectedAccount?.Id;
             UpdateButtons();
             var curLabel = curInfo != null && !string.IsNullOrEmpty(curInfo.Email) ? curInfo.Email
                 : (curInfo != null && !string.IsNullOrEmpty(curInfo.Plan) ? "(" + curInfo.Plan + ")" : "未登录");
             SetStatus(error ?? string.Format("共 {0} 项 · 当前：{1}", newRows.Count, apiStatus ?? (File.Exists(Paths.AuthFile) ? curLabel : "未登录")),error!=null);
+            RestartQueries();
         }
-        private string SecondsCurrent;
+
+        private bool CanQuery => online.Checked && Visible && WindowState != FormWindowState.Minimized;
+
+        private void RestartQueries()
+        {
+            queries?.Cancel();
+            queries?.Dispose();
+            queries = CanQuery ? new CancellationTokenSource() : null;
+            quotaTimer.Enabled = CanQuery;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                row.Checking = false;
+                row.NextCheck = long.MaxValue;
+                if (row.Account.Api != null || row.Plan == "API Key") row.Usage = new Quota("不支持查询", "—");
+                else if (row.IsManual) row.Usage = new Quota("无凭证", "—", false);
+                else
+                {
+                    row.Usage = new Quota(CanQuery ? "查询中…" : "未查询");
+                    row.NextCheck = 0;
+                }
+                list.ShowUsage(i, row.Usage, 0);
+            }
+            if (CanQuery) UpdateQuotas();
+        }
+
+        private void UpdateQuotas()
+        {
+            if (queries == null) return;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                if (row.Usage.Due(now))
+                {
+                    row.Usage = new Quota("复查中…");
+                    list.ShowUsage(i, row.Usage, now);
+                    row.NextCheck = 0;
+                }
+                else if (row.Usage.ResetAt > 0) list.Rows[i].Cells["countdown"].Value = row.Usage.Countdown(now);
+                if (!row.Checking && now >= row.NextCheck) CheckQuota(i, row, queries.Token);
+            }
+        }
+
+        private async void CheckQuota(int index, RowInfo row, CancellationToken token)
+        {
+            row.Checking = true;
+            Quota result;
+            try
+            {
+                var info = AuthInfo.Parse(row.Account.AuthJson);
+                if (row.IsCurrent)
+                {
+                    // Codex may have renewed the current login since the snapshot was saved.
+                    var live = AuthInfo.Parse(TryRead(Paths.AuthFile));
+                    if (live.AccountId != "" && live.AccountId == info.AccountId) info = live;
+                }
+                result = string.IsNullOrWhiteSpace(info.AccessToken) || string.IsNullOrWhiteSpace(info.AccountId)
+                    ? new Quota("缺少登录信息") : await QuotaClient.ReadAsync(info, token, quotaClient);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            catch (Exception) { result = new Quota("查询失败"); }
+            // A list reload or a hidden window invalidates every outstanding row index.
+            if (token.IsCancellationRequested || IsDisposed) return;
+            row.Usage = result;
+            row.Checking = false;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            row.NextCheck = now + 300;
+            list.ShowUsage(index, result, now);
+        }
 
         private void OnSaveCurrent()
         {

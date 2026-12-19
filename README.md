@@ -20,6 +20,7 @@ A tiny, portable, single-file Windows GUI for switching between multiple **OpenA
 - **Switch instantly** — click a row, press `切换选中账号` (or double-click), and the snapshot is written back to `auth.json`; the previously active account is auto-saved first, so you never lose it
 - **Add / Import / Delete** — import any `auth.json` backup, rename notes, delete snapshots
 - **Shows the active account** — `● 当前生效` marker in the list; status bar shows what Codex is currently using
+- **Quota monitor** — enable `在线查询额度` to check the saved ChatGPT accounts against [the usage endpoint used by Codex](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/rate_limit_resets.rs). The table shows availability, a live reset countdown and the lowest remaining percentage across the included windows. The app queries again at reset and every five minutes while visible. API keys and third-party profiles are excluded.
 - **Safety guard** — refuses to switch while Codex is running, so it cannot corrupt the login state
 - **Tray resident** — closing the window minimizes to the system tray instead of exiting
 - **Copy a single directory** — accounts are stored next to the exe (`codex-accounts.json`, plain JSON), so you can carry the whole thing on a USB stick
@@ -58,7 +59,7 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
     /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
     /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
-    src\Program.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs
+    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs src\Help.cs
 ```
 
 Use Visual Studio 2022 Developer Command Prompt (Roslyn). Regenerate the icon:
@@ -82,6 +83,7 @@ IconGen.exe .
 - **一键切换** — 选中账号点「切换选中账号」（或双击），快照写回 `auth.json`；切换前当前账号会**自动保存**，不会丢
 - **添加 / 导入 / 删除** — 可导入任意 `auth.json` 备份、改备注、删除快照
 - **当前生效标识** — 列表里标 `● 当前生效`，底部显示 Codex 当前账号
+- **额度监控** — 勾选「在线查询额度」后，可查看每个已保存的官方账号是否可用、距离重置还有多久、额度是否用尽。悬停可看各周期的用量和重置时间。
 - **防误操作** — 检测到 Codex 正在运行会阻止切换，避免写坏登录态
 - **托盘常驻** — 关闭窗口只缩到系统托盘，不退出
 - **整个文件夹拷走** — 账号存在 exe 同目录的 `codex-accounts.json`（明文 JSON），U 盘带走即用
@@ -94,6 +96,12 @@ IconGen.exe .
 3. 以后切号：先退出 Codex → 选中账号 → 点 **切换选中账号**（或双击该行）
 
 > 快照按 ChatGPT 账号 ID（`chatgpt_account_id`）区分，所以同一邮箱的两个工作区算两个账号。
+
+### 查看额度
+
+「在线查询额度」每次启动默认关闭。开启后，程序使用每个已保存官方账号的访问令牌向 [Codex 使用的 ChatGPT 用量接口](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/rate_limit_resets.rs)只读查询。查询不切换账号，不调用模型，不续期或写回登录凭证。API Key 和第三方 API 不参与查询。
+
+窗口可见时每 5 分钟更新一次，点「刷新」可立即重查。倒计时每秒更新。可用时显示下一次重置时间，受限时显示预计恢复时间。如果多个周期都已用尽，按最晚解除的限制计算。归零后重新查询确认。剩余百分比取各周期中最低的一个，额外点数单独提示。网络、登录或接口异常时，无法确认的额度显示「未知」。
 
 ### 第三方 API
 
@@ -118,6 +126,8 @@ API 模式不替换登录文件，使用 `model_catalog_json` 和 `config.toml` 
 
 ### 从源码构建
 
+安装 .NET SDK 8 后可在 PowerShell 中运行 `./tools/build.ps1 build`。运行 `./tools/build.ps1 test` 可使用虚构账号和模拟接口测试窗体并生成预览。也可以直接使用 Roslyn 编译。
+
 ```bat
 csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /win32icon:src\app.ico /win32manifest:src\app.manifest ^
@@ -126,7 +136,7 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
     /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
     /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
-    src\Program.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs
+    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs src\Help.cs
 ```
 
 请使用 Visual Studio 2022 开发者命令提示符（Roslyn）。重新生成图标：
