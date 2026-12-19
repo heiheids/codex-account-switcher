@@ -104,6 +104,12 @@ namespace CodexAccountSwitcher
             return rows;
         }
         public static List<HistoryItem> Inspect(){using(var db=new ThreadIndex(false)) return Inspect(db);}
+        // 单个会话文件超过阈值，续聊时请求体可能被网关以 413 拒绝。
+        public static bool HasLargeSessions(long thresholdBytes = 20L * 1024 * 1024)
+        {
+            try { return Inspect().Any(x => x.Size > thresholdBytes); }
+            catch { return false; }
+        }
         static void Verify(HistoryItem row) {
             var info=new FileInfo(row.FilePath);
             if(info.Length!=row.Size || info.LastWriteTimeUtc.Ticks!=row.Stamp) throw new IOException("会话文件已变化，请退出 Codex 后重新检查。");
