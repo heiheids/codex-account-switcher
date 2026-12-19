@@ -1030,7 +1030,10 @@ namespace CodexAccountSwitcher
             ApiConfig.Apply(p);
             selectedId=p==null?null:"api:"+p.Id;
             RefreshList();
-            SetStatus((p==null?(unified.Checked?"已切回官方":"已恢复原配置"):"已启用 "+p.Name+" · "+p.Model)+(unified.Checked?"，重启后可继续共享对话。":"，请重新打开 Codex 并新建对话。"));
+            var next = (p==null?(unified.Checked?"已切回官方":"已恢复原配置"):"已启用 "+p.Name+" · "+p.Model)+(unified.Checked?"，重启后可继续共享对话。":"，请重新打开 Codex 并新建对话。");
+            if(p!=null && unified.Checked && History.HasLargeSessions())
+                next += "提示：检测到超大历史会话，若续聊报 413，请新建对话。";
+            SetStatus(next);
         }
 
         private void OnSwitch(Account account)
