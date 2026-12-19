@@ -14,8 +14,8 @@ namespace CodexAccountSwitcher
         const string Saved = "# cas-saved: ";
         // Shared provider convention adapted from CC Switch (see THIRD-PARTY-NOTICES.md).
         const string Mirror = "# cas-unified-official\r\nmodel_provider = \"custom\"\r\nmodel_providers.custom = { name = \"OpenAI\", requires_openai_auth = true, supports_websockets = true, wire_api = \"responses\" }\r\n# cas-end\r\n";
-        static readonly Regex Block = new Regex(@"\A# cas-api ([a-f0-9]{32}) ([a-f0-9]{32})\r?\n[\s\S]*?^# cas-end\r?\n", RegexOptions.Multiline);
-        static bool Shared(string text) => text.StartsWith(Mirror,StringComparison.Ordinal) || Block.Match(text).Value.Contains("\nmodel_provider = \"custom\"\r\n");
+        static readonly Regex Block = new Regex(@"\A# cas-api ([a-f0-9]{32}) ([a-f0-9]{32})\n[\s\S]*?^# cas-end\n", RegexOptions.Multiline);
+        static bool Shared(string text) { var t=Normalize(text); return t.StartsWith(MirrorLf,StringComparison.Ordinal) || Block.Match(t).Value.Contains("\nmodel_provider = \"custom\"\n"); }
         internal static bool Unified => Shared(Read());
         static void CheckShared(string original) {
             if(Regex.IsMatch(original,@"(?m)^\s*(?:\[\s*)?['"" ]*model_providers['"" ]*\s*(?:[=\]]|\.\s*['"" ]*custom['"" ]*\s*[.\]=])"))
@@ -35,32 +35,42 @@ namespace CodexAccountSwitcher
             return Mirror+string.Join("\n",lines);
         }
         internal static void SetUnified(bool enabled) {
-            var before=Read(); if(enabled==Shared(before)) return;
-            var original=Original(before); var block=Block.Match(before); string result;
+            var before=Read(); var norm=Normalize(before); if(enabled==Shared(norm)) return;
+            var original=Original(norm); var block=Block.Match(norm); string result;
             if(!block.Success) result=enabled?Official(original):original;
             else {
                 var own="cas_"+block.Groups[1].Value;
                 if(enabled) CheckShared(original);
                 var from=enabled?own:"custom"; var to=enabled?"custom":own;
-                var a="\nmodel_provider = "+Q(from)+"\r\n"; var b="\nmodel_providers."+from+" = {";
+                var a="\nmodel_provider = "+Q(from)+"\n"; var b="\nmodel_providers."+from+" = {";
                 if(!block.Value.Contains(a)||!block.Value.Contains(b)) throw new IOException("API 托管配置已改变，请重新启用 API 后再试。");
-                result=block.Value.Replace(a,"\nmodel_provider = "+Q(to)+"\r\n").Replace(b,"\nmodel_providers."+to+" = {")+before.Substring(block.Length);
+                result=block.Value.Replace(a,"\nmodel_provider = "+Q(to)+"\n").Replace(b,"\nmodel_providers."+to+" = {")+norm.Substring(block.Length);
             }
             if(Read()!=before) throw new IOException("配置已改变，请刷新。");
+            if(before.Contains("\r\n")) result=ToEol(Clean(result),"\r\n");
+            else result=Clean(result);
             Paths.AtomicWrite(Config,result);
         }
         static readonly Regex Root = new Regex(@"^\s*(?:[""']?)(model|model_provider|model_context_window|model_auto_compact_token_limit|model_reasoning_effort|model_catalog_json|profile|service_tier|model_reasoning_summary|model_verbosity)[""']?\s*=\s*(.*)$");
-        internal static string Active => Block.Match(Read()).Groups[1].Value;
-        internal static bool Current(ApiProfile p) => Block.Match(Read()).Groups[2].Value==p.Revision;
+        internal static string Active => Block.Match(Normalize(Read())).Groups[1].Value;
+        internal static bool Current(ApiProfile p) => Block.Match(Normalize(Read())).Groups[2].Value==p.Revision;
         static string Q(string text) => Json.Serialize(text);
+        // 把 LF/CRLF/混合换行统一归一化为 LF 再匹配，避免编辑器/工具改写换行导致误判。
+        static string Normalize(string text) { return text.Replace("\r\n", "\n").Replace('\r', '\n'); }
+        static string MirrorLf => Normalize(Mirror);
+        static bool IsMirror(string input) { return Normalize(input).StartsWith(MirrorLf, StringComparison.Ordinal); }
+        // 写入前消除空行、重复 \r，保证文件始终是规范 CRLF 或 LF。
+        static string Clean(string text) { return Normalize(text); }
+        static string ToEol(string text, string eol) { return eol == "\n" ? text : text.Replace("\n", eol); }
         static string Original(string input)
         {
-            if(input.StartsWith(Mirror,StringComparison.Ordinal)) return Regex.Replace(input.Substring(Mirror.Length),"^"+Regex.Escape(Saved),"",RegexOptions.Multiline);
-            if(!Block.IsMatch(input)) {
-                if(input.Contains("# cas-api ") || input.Contains("# cas-unified-official") || input.Contains(Saved)) throw new IOException("配置标记冲突，未修改配置。");
-                return input;
+            var text=Normalize(input);
+            if(IsMirror(text)) return Regex.Replace(text.Substring(MirrorLf.Length),"^"+Regex.Escape(Saved),"",RegexOptions.Multiline);
+            if(!Block.IsMatch(text)) {
+                if(text.Contains("# cas-api ") || text.Contains("# cas-unified-official") || text.Contains(Saved)) throw new IOException("配置标记冲突，未修改配置。");
+                return text;
             }
-            return Regex.Replace(Block.Replace(input,"",1),"^"+Regex.Escape(Saved),"",RegexOptions.Multiline);
+            return Regex.Replace(Block.Replace(text,"",1),"^"+Regex.Escape(Saved),"",RegexOptions.Multiline);
         }
         static string Prepare(string original)
         {
@@ -88,9 +98,10 @@ namespace CodexAccountSwitcher
         }
         internal static void Apply(ApiProfile p)
         {
-            string before=Read(); if(p==null && !Block.IsMatch(before) && !before.Contains("# cas-api ")) return;
-            bool shared=Shared(before);
-            string original=Original(before), result=original;
+            string before=Read(); var norm=Normalize(before);
+            if(p==null && !Block.IsMatch(norm) && !norm.Contains("# cas-api ")) return;
+            bool shared=Shared(norm);
+            string original=Original(norm), result=original;
             if(shared && p==null) result=Official(original);
             if(p!=null) {
                 if(shared) CheckShared(original);
@@ -108,8 +119,10 @@ namespace CodexAccountSwitcher
                 Paths.AtomicWrite(file,Catalog(p));
             }
             if(Read()!=before) throw new IOException("配置已被其他程序更改，请刷新后重试。");
+            if(before.Contains("\r\n")) result=ToEol(Clean(result),"\r\n");
+            else result=Clean(result);
             Paths.AtomicWrite(Config,result);
-            var previous=Block.Match(before).Groups[2].Value;
+            var previous=Block.Match(norm).Groups[2].Value;
             if(previous!="" && previous!=p?.Revision) {
                 var old=Path.Combine(Paths.Home,"cas-model-"+previous+".json");
                 try { if(File.Exists(old)) File.Delete(old); } catch(IOException) {} catch(UnauthorizedAccessException) {}
