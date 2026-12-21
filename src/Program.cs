@@ -491,6 +491,9 @@ namespace CodexAccountSwitcher
             restoreBtn = MakeButton("恢复原配置",418,68,100);
             restoreBtn.Click += (s,e) => SwitchApi(null);
             Controls.Add(restoreBtn);
+            var diagnostics = MakeButton("请求诊断",526,68,100);
+            diagnostics.Click += (s,e) => { using (var dialog = new RequestDialog()) dialog.ShowDialog(this); };
+            Controls.Add(diagnostics);
             online.Location = new Point(ClientSize.Width - 218, 74);
             online.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             online.CheckedChanged += (s, e) => RestartQueries();
@@ -589,7 +592,20 @@ namespace CodexAccountSwitcher
             Disposed += (s,e) => { queries?.Cancel(); queries?.Dispose(); quotaTimer.Dispose(); };
             RefreshList();
             try { ApiConfig.ResumeRelay(); }
-            catch (Exception) { SetStatus("本机输出限制转发未启动。请完全退出 Codex，然后重新启用该 API。", true); }
+            catch (Exception) { SetStatus("本机转发未启动。请完全退出 Codex，然后重新启用该 API。", true); }
+            var monitor = new System.Windows.Forms.Timer { Interval = 2000 };
+            long lastAlert = 0;
+            monitor.Tick += (s,e) => {
+                RequestHealth.ObserveSettings();
+                var alert = RequestHealth.LastError;
+                if (alert != null && alert.Sequence > lastAlert) {
+                    lastAlert = alert.Sequence;
+                    SetStatus(alert.Description + "  ·  点击「请求诊断」查看建议", true);
+                    if (!Visible) tray.ShowBalloonTip(4000, "Codex 请求过大", alert.Description, ToolTipIcon.Warning);
+                }
+            };
+            monitor.Start();
+            Disposed += (s,e) => monitor.Dispose();
             Disposed += (s,e) => ApiConfig.StopRelay();
 
             if (startHidden)
@@ -620,7 +636,7 @@ namespace CodexAccountSwitcher
 
         private void ExitApp()
         {
-            if (ApiConfig.Relaying && MessageBox.Show(this, "退出会停止最大输出限制转发，当前 API 将无法连接。下次使用 Codex 前请先启动切换器。\n\n仍要退出吗？",
+            if (ApiConfig.Relaying && MessageBox.Show(this, "退出会停止本机转发，当前 API 将无法连接。下次使用 Codex 前请先启动切换器。\n\n仍要退出吗？",
                 "停止本机转发", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             ExitFlag.Called = true;
             tray.Visible = false;
@@ -1076,7 +1092,9 @@ namespace CodexAccountSwitcher
         private void SwitchApi(ApiProfile p)
         {
             if(HasCodexRunning()) { SetStatus("请完全退出 Codex 后再切换。",true); return; }
-            var limitNotice = p?.MaxOutputTokens == null ? "" : "\n最大输出：" + p.MaxOutputTokens + " tokens / 次。请求经本机转发，请保持切换器运行。";
+            var limitNotice = p?.MaxOutputTokens == null ? "" : "\n最大输出：" + p.MaxOutputTokens + " tokens / 次。";
+            if (p?.CompactPercent > 0) limitNotice += "\n提前压缩：" + (string.IsNullOrEmpty(p.Context) ? "最多 96,000 tokens" : p.CompactPercent + "%") + "（保留更早的原阈值）";
+            if (p?.NeedsRelay == true) limitNotice += "\n本机转发上限：" + p.BodyLimitMiB + " MiB。请保持切换器运行。";
             if(p!=null && MessageBox.Show(this,"将模型请求和附带的上下文发送到：\n"+p.Url+"\n模型："+p.Model+limitNotice+"\n仅在信任该服务时继续。","启用第三方 API",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return;
             ApiConfig.Apply(p);
             selectedId=p==null?null:"api:"+p.Id;

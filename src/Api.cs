@@ -18,6 +18,19 @@ namespace CodexAccountSwitcher
     {
         public string Id, Name, Url, Model, Secret, Context, Effort, Revision;
         public int? MaxOutputTokens;
+        public int CompactPercent = 75, BodyLimitMiB = 128;
+        public bool MonitorRequests;
+        internal bool NeedsRelay => MaxOutputTokens.HasValue || MonitorRequests;
+
+        internal int? CompactLimit(CodexSettings original)
+        {
+            if (CompactPercent == 0) return original.Compact;
+            if (CompactPercent < 1 || CompactPercent > 100) throw new ArgumentException("压缩阈值必须为 1–100%。");
+            // A context from another model must not drive this profile's threshold.
+            if (!int.TryParse(Context, out int size) && Model == original.Model) size = original.Context ?? 0;
+            int limit = size > 0 ? Math.Max(1, (int)((long)size * CompactPercent / 100)) : 96000;
+            return original.Compact > 0 ? Math.Min(limit, original.Compact.Value) : limit;
+        }
         // Display preferences only. Stored amounts always use whole tokens, including legacy profiles.
         public bool ContextInMillions, OutputInThousands;
         public bool Vision;
@@ -197,21 +210,55 @@ namespace CodexAccountSwitcher
             Text = p == null ? "添加 API" : "编辑 API";
             Font = new Font("Microsoft YaHei UI",9.5f); AutoScaleMode = AutoScaleMode.Dpi;
             FormBorderStyle = FormBorderStyle.FixedDialog; StartPosition = FormStartPosition.CenterParent;
-            BackColor = Color.White; ClientSize = new Size(510,528); MaximizeBox = MinimizeBox = false;
+            BackColor = Color.White; ClientSize = new Size(510,626); MaximizeBox = MinimizeBox = false;
             Controls.Add(new Label { Text = "OpenAI Responses 兼容接口  ·  地址示例：https://api.example.com/v1", AutoSize=true, Location=new Point(20,16), ForeColor=Color.SlateGray });
             Row("配置名称", name, 52); Row("Base URL",url,94); Row("API Key",key,136);
             key.UseSystemPasswordChar = true;
             Row("模型 ID",model,178,268); fetch.SetBounds(392,176,94,30); Controls.Add(fetch);
             tip.SetBounds(116,209,375,24); tip.Text="点击获取模型，或直接输入模型 ID"; Controls.Add(tip);
-            var context = new TokenField(this, "Context", "上下文", "M", 239, p?.Context, p == null || p.ContextInMillions);
+            var context = new TokenField(this, "Context", "上下文", "M", 239, p == null ? "128000" : p.Context, p == null || p.ContextInMillions);
             var output = new TokenField(this, "MaxOutputTokens", "最大输出", "K", 281, p?.MaxOutputTokens?.ToString(), p == null || p.OutputInThousands);
-            Controls.Add(new Label { Text="设置最大输出后经本机转发，请保持切换器运行。", AutoSize=true, Location=new Point(113,311), ForeColor=Color.SlateGray });
-            Row("推理等级",effort,347,200); effort.Items.AddRange(ApiProfile.Levels); effort.Items.Add("不发送");
-            vision.Location = new Point(116,388); Controls.Add(vision);
-            Controls.Add(new Label {Text="配置列表使用 Windows 加密。请勿分享 Codex 的配置文件。",AutoSize=true,Location=new Point(20,426),ForeColor=Color.SlateGray});
+            Row("推理等级",effort,323,130); effort.Items.AddRange(ApiProfile.Levels); effort.Items.Add("不发送");
+            vision.Location = new Point(265,325); Controls.Add(vision);
+            var early = new CheckBox { Name="EarlyCompact", Text="提前压缩", Checked=p?.CompactPercent != 0, AutoSize=true, Location=new Point(22,371) };
+            var percent = new NumericUpDown { Name="CompactPercent", Minimum=1, Maximum=100, Value=p?.CompactPercent > 0 ? Math.Min(100,p.CompactPercent) : 75 };
+            percent.SetBounds(116,368,72,28);
+            var threshold = new Label { Name="Threshold", Location=new Point(193,372), Size=new Size(305,24), ForeColor=Color.SlateGray };
+            var monitor = new CheckBox { Name="MonitorRequests", Text="监测请求大小和 413 来源（本机转发）", AutoSize=true,
+                Location=new Point(22,410), Checked=p?.MonitorRequests ?? true };
+            var bodyLimit = new NumericUpDown { Name="BodyLimitMiB", Minimum=1, Maximum=256, Value=Math.Max(1, Math.Min(256,p?.BodyLimitMiB ?? 128)) };
+            Row("请求体上限",bodyLimit,448,85);
+            Controls.AddRange(new Control[]{ early, percent, threshold, monitor,
+                new Label { Text="MiB（仅限本机，不能提高上游上限）", AutoSize=true, Location=new Point(210,452), ForeColor=Color.SlateGray },
+                new Label { Text="启用监测或设置最大输出后，请保持切换器在托盘运行。", AutoSize=true, Location=new Point(20,494), ForeColor=Color.SlateGray },
+                new Label { Text="监测只记录大小、状态和时间，不保存对话、图片或密钥。", AutoSize=true, Location=new Point(20,519), ForeColor=Color.SlateGray } });
+            void UpdatePolicy()
+            {
+                bodyLimit.Enabled = monitor.Checked || Controls["MaxOutputTokens"].Text.Trim() != "";
+                percent.Enabled = early.Checked;
+                try {
+                    var count = context.Tokens;
+                    threshold.Text = !early.Checked ? "沿用原配置或 Codex 默认值" : count.HasValue
+                        ? "%  ·  约 " + Math.Max(1L,(long)count.Value * (int)percent.Value / 100).ToString("N0") + " tokens（取较早值）"
+                        : "%  ·  参考同模型原配置，未知时用 96,000";
+                } catch (ArgumentException) { threshold.Text = "请检查上下文"; }
+            }
+            early.CheckedChanged += (s,e) => UpdatePolicy(); percent.ValueChanged += (s,e) => UpdatePolicy();
+            monitor.CheckedChanged += (s,e) => UpdatePolicy(); Controls["MaxOutputTokens"].TextChanged += (s,e) => UpdatePolicy();
+            Controls["Context"].TextChanged += (s,e) => UpdatePolicy();
+            ((ComboBox)Controls["ContextUnit"]).SelectedIndexChanged += (s,e) => UpdatePolicy();
+            UpdatePolicy();
+            var recommended = new Button { Name="Recommended413", Text="413 推荐设置", FlatStyle=FlatStyle.Flat, ForeColor=Color.FromArgb(0,95,176) };
+            recommended.SetBounds(22,570,132,34);
+            recommended.Click += (s,e) => {
+                Controls["Context"].Text = "0.128M";
+                early.Checked = true; percent.Value = 75;
+                monitor.Checked = true; bodyLimit.Value = 128;
+            };
+            Controls.Add(recommended);
             var ok = new Button { Text="保存", BackColor=Color.FromArgb(0,105,194), ForeColor=Color.White, FlatStyle=FlatStyle.Flat };
             var cancel = new Button {Text="取消",DialogResult=DialogResult.Cancel};
-            ok.SetBounds(294,470,92,34); cancel.SetBounds(394,470,92,34); Controls.AddRange(new Control[]{ok,cancel}); AcceptButton=ok; CancelButton=cancel;
+            ok.SetBounds(294,570,92,34); cancel.SetBounds(394,570,92,34); Controls.AddRange(new Control[]{ok,cancel}); AcceptButton=ok; CancelButton=cancel;
             name.Text=p?.Name; url.Text=p?.Url; key.Text=p?.Secret; model.Text=p?.Model; vision.Checked=p?.Vision ?? false;
             effort.SelectedItem=p==null ? "low" : p.Effort=="" ? "不发送" : p.Effort;
             url.TextChanged += (s,e) => { key.Clear(); model.Items.Clear(); model.Text=""; tip.Text="地址已更改，请重新填写密钥和模型"; };
@@ -242,6 +289,7 @@ namespace CodexAccountSwitcher
                         Name=string.IsNullOrWhiteSpace(name.Text)?new Uri(address).Host:name.Text.Trim(),
                         Url=address, Secret=key.Text.Trim(), Model=model.Text.Trim(), Vision=vision.Checked,
                         Context=size.ToString(), MaxOutputTokens=outputLimit,
+                        CompactPercent=early.Checked ? (int)percent.Value : 0, BodyLimitMiB=(int)bodyLimit.Value, MonitorRequests=monitor.Checked,
                         ContextInMillions=context.Scaled, OutputInThousands=output.Scaled,
                         Effort=effort.SelectedIndex==ApiProfile.Levels.Length?"":(string)effort.SelectedItem
                     };

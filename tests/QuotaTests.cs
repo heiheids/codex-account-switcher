@@ -172,10 +172,12 @@ internal static class QuotaTests
         }
         var legacy = new JavaScriptSerializer().Deserialize<ApiProfile>("{\"Context\":\"32768\",\"Effort\":\"low\"}");
         Check(legacy.MaxOutputTokens == null, "Old profiles have no limit");
+        Check(legacy.BodyLimitMiB == 128 && legacy.CompactPercent == 75 && !legacy.NeedsRelay, "Legacy direct profile stays direct");
         using (var editor = new ApiEditor(null))
         {
             Check(editor.Controls["MaxOutputTokens"].Text == "", "Add API starts blank");
             Check(editor.Controls["ContextUnit"].Text == "M" && editor.Controls["MaxOutputTokensUnit"].Text == "K", "New display units");
+            Check(editor.Controls["Context"].Text == "0.128" && ((CheckBox)editor.Controls["MonitorRequests"]).Checked, "New profile defaults");
         }
         legacy.Id = Guid.NewGuid().ToString("N");
         legacy.Model = "demo-model"; legacy.Name = "示例 API"; legacy.Url = "https://api.example.com/v1";
@@ -201,6 +203,9 @@ internal static class QuotaTests
             outputUnit.SelectedItem = "tokens";
             Check(output.Text == "8192", "K to raw tokens");
             outputUnit.SelectedItem = "K";
+            ((Button)editor.Controls["Recommended413"]).PerformClick();
+            Check(context.Text == "0.128" && output.Text == "8.192" && ((CheckBox)editor.Controls["MonitorRequests"]).Checked, "413 preset keeps output budget");
+            Check(editor.Controls["Threshold"].Text.Contains(96000.ToString("N0")), "Live calculated threshold");
             using (var image = new Bitmap(editor.Width, editor.Height))
             {
                 editor.DrawToBitmap(image, new Rectangle(Point.Empty, editor.Size));
@@ -208,17 +213,58 @@ internal static class QuotaTests
             }
             editor.AcceptButton.PerformClick();
             Check(editor.Result?.MaxOutputTokens == 8192, "Save edited limit");
-            Check(editor.Result.Context == "500000", "Context stored in raw tokens");
+            Check(editor.Result.Context == "128000", "Context stored in raw tokens");
             ApiProfile.Save(new List<ApiProfile> { editor.Result });
         }
         var profile = ApiProfile.Load().Single();
         using (var editor = new ApiEditor(profile))
         {
             Check(editor.Controls["MaxOutputTokens"].Text == "8.192" && editor.Controls["MaxOutputTokensUnit"].Text == "K", "Saved output unit");
-            Check(editor.Controls["Context"].Text == "0.5" && editor.Controls["ContextUnit"].Text == "M", "Saved context unit");
+            Check(editor.Controls["Context"].Text == "0.128" && editor.Controls["ContextUnit"].Text == "M", "Saved context unit");
+            Check(profile.MonitorRequests && profile.BodyLimitMiB == 128 && profile.CompactPercent == 75, "Saved request policy");
         }
         Check(OutputRelay.LimitBody("{\"max_output_tokens\":128}", 8192).Contains(":128"), "Keep smaller request cap");
         Task.Run(() => TestRelay(profile)).GetAwaiter().GetResult();
+        var configPath = Path.Combine(Paths.Home,"config.toml");
+        File.WriteAllText(configPath,"model = 'demo-model'\nmodel_context_window = 128000\nmodel_auto_compact_token_limit = 96000\nmodel_reasoning_effort = 'low'\n");
+        using (var dialog = new RequestDialog())
+        using (var image = new Bitmap(dialog.Width, dialog.Height))
+        {
+            dialog.StartPosition = FormStartPosition.Manual;
+            dialog.Location = new Point(-5000,-5000);
+            dialog.ShowInTaskbar = false;
+            dialog.Show();
+            dialog.DrawToBitmap(image, new Rectangle(Point.Empty, dialog.Size));
+            image.Save(Path.Combine(Paths.ExeDir, "..", "diagnostics-preview.png"), ImageFormat.Png);
+        }
+    }
+
+    static void TestSettings()
+    {
+        var file = Path.Combine(Paths.Home, "config.toml");
+        string original = "model = 'demo-model'\nmodel_context_window = 128_000 # note\nmodel_auto_compact_token_limit = 64000\n" +
+            "tool_output_token_limit = 4096\nmodel_reasoning_effort = 'low'\n[profiles.test]\nmodel_context_window = 900000\n";
+        File.WriteAllText(file,original);
+        RequestHealth.ObserveSettings();
+        var parameters = ApiConfig.InspectSettings();
+        Check(parameters.Model == "demo-model" && parameters.Effort == "low" && parameters.ToolLimit == 4096, "Read selected TOML parameters");
+        Check(parameters.Context == 128000 && parameters.SuggestedLimit == 96000, "Ignore nested profile settings");
+        var profile = new ApiProfile { Id=Guid.NewGuid().ToString("N"), Revision=Guid.NewGuid().ToString("N"), Name="Demo", Url="https://example.invalid/v1", Model="demo-model", Context="128000", Effort="low" };
+        ApiConfig.Apply(profile);
+        Check(ApiConfig.InspectSettings().Compact == 64000, "Keep earlier manual threshold");
+        ApiConfig.Apply(null);
+        Check(File.ReadAllText(file) == original, "Restore original TOML exactly");
+        string changed = original.Replace("128_000", "64_000").Replace("64000", "50000");
+        File.WriteAllText(file,changed);
+        RequestHealth.ObserveSettings();
+        Check(File.ReadAllText(file) == changed && RequestHealth.Entries.Any(x => x.Contains("配置变化")), "Detect external edit without writing");
+        Check(ApiConfig.InspectSettings().SuggestedLimit == 48000, "Recalculate advice after context change");
+        profile.Context = "";
+        Check(profile.CompactLimit(ApiConfig.InspectSettings()) == 48000, "Same model context fallback");
+        profile.CompactPercent = 0;
+        Check(profile.CompactLimit(ApiConfig.InspectSettings()) == 50000, "Disabled policy preserves Codex value");
+        profile.CompactPercent = 75;
+        Check(profile.CompactLimit(new CodexSettings()) == 96000, "Unknown window fallback");
     }
 
     static async Task TestRelay(ApiProfile profile)
@@ -241,7 +287,8 @@ internal static class QuotaTests
             {
                 ApiConfig.Apply(profile);
                 var text = File.ReadAllText(config);
-                Check(text.Contains("model_context_window = 500000"), "Codex reads the converted context");
+                Check(text.Contains("model_context_window = 128000"), "Codex reads the converted context");
+                Check(text.Contains("model_auto_compact_token_limit = 96000"), "Write 75% threshold");
                 Check(!text.Contains(profile.Secret) && text.Contains("# cas-output-relay"), "Relay hides upstream secret");
                 string host = Regex.Match(text, "base_url = \"([^\"]+)\"").Groups[1].Value;
                 string token = Regex.Match(text, "experimental_bearer_token = \"([^\"]+)\"").Groups[1].Value;
@@ -279,7 +326,55 @@ internal static class QuotaTests
                     Check(await Task.WhenAny(first, Task.Delay(4000)) == first && await first == "data: first", "Stream before upstream closes");
                     ctx.Response.Close();
                 }
+                // Exercise the old 32 MiB boundary using synthetic JSON; no external traffic.
+                var large = new byte[33 * 1024 * 1024];
+                for (int i = 0; i < large.Length; i++) large[i] = (byte)'a';
+                Encoding.ASCII.GetBytes("{\"input\":\"").CopyTo(large, 0);
+                large[large.Length - 2] = (byte)'"'; large[large.Length - 1] = (byte)'}';
+                var sending = client.PostAsync(host + "/responses", new ByteArrayContent(large));
+                var accepted = server.GetContextAsync();
+                if (await Task.WhenAny(accepted,Task.Delay(6000)) != accepted) throw new TimeoutException("Large request did not pass through");
+                var big = await accepted;
+                Check(big.Request.ContentLength64 > large.Length, "33 MiB request accepted and output cap appended");
+                await big.Request.InputStream.CopyToAsync(Stream.Null);
+                big.Response.Close(Encoding.UTF8.GetBytes("{}"), false);
+                using (var reply = await sending) Check(reply.IsSuccessStatusCode, "Pass former 32 MiB barrier");
                 profile.MaxOutputTokens = null;
+                profile.BodyLimitMiB = 1;
+                ApiProfile.Save(new List<ApiProfile> { profile });
+                ApiConfig.Apply(profile);
+                ApiConfig.StopRelay();
+                ApiConfig.ResumeRelay();
+                Check(ApiConfig.Relaying, "Monitor without output cap resumes");
+                text = File.ReadAllText(config);
+                host = Regex.Match(text, "base_url = \"([^\"]+)\"").Groups[1].Value;
+                token = Regex.Match(text, "experimental_bearer_token = \"([^\"]+)\"").Groups[1].Value;
+                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                var payload = new byte[1048577];
+                using (var rejected = await client.PostAsync(host + "/responses", new ByteArrayContent(payload)))
+                {
+                    Check((int)rejected.StatusCode == 413 && rejected.Headers.GetValues("X-CAS-413-Source").Single() == "local", "Local body size rejection");
+                    Check((await rejected.Content.ReadAsStringAsync()).Contains("cas_local_limit"), "Local 413 body explains cause");
+                    Check(RequestHealth.LastError.Description.Contains("本机"), "Local diagnostic");
+                }
+                const string sample = "{\"input\":\"PRIVATE-DEMO\"}";
+                var upstream = client.PostAsync(host + "/responses/compact", new StringContent(sample));
+                var receive = server.GetContextAsync();
+                if (await Task.WhenAny(receive,Task.Delay(5000)) != receive) throw new TimeoutException("Missing compact request");
+                var compact = await receive;
+                Check(compact.Request.RawUrl == "/v1/responses/compact", "Rejected request never reached upstream");
+                using (var reader = new StreamReader(compact.Request.InputStream))
+                    Check(reader.ReadToEnd() == sample, "Monitoring forwards unchanged body");
+                compact.Response.StatusCode = 413;
+                compact.Response.Close(Encoding.UTF8.GetBytes("upstream rejection"), false);
+                using (var rejected = await upstream)
+                {
+                    Check((int)rejected.StatusCode == 413 && rejected.Headers.GetValues("X-CAS-413-Source").Single() == "upstream", "Identify upstream limit");
+                    Check(await rejected.Content.ReadAsStringAsync() == "upstream rejection", "Original upstream error preserved");
+                    Check(RequestHealth.LastError.Advice.Contains("新建会话"), "Actionable compaction failure");
+                }
+                Check(!RequestHealth.Entries.Any(x => x.Contains(token) || x.Contains(profile.Secret) || x.Contains("PRIVATE-DEMO")), "No secrets or input in history");
+                profile.MonitorRequests = false;
                 ApiConfig.Apply(profile);
                 Check(!ApiConfig.Relaying && File.ReadAllText(config).Contains(profile.Url), "Clearing limit restores direct URL");
                 ApiConfig.Apply(null);
@@ -298,6 +393,7 @@ internal static class QuotaTests
             Application.SetCompatibleTextRenderingDefault(false);
             TestLimits();
             TestForm();
+            TestSettings();
             TestOutputLimit();
             Console.WriteLine("PASS: " + passed + " checks");
             return 0;

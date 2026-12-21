@@ -36,7 +36,7 @@ A tiny, portable, single-file Windows GUI for switching between multiple **OpenA
 
 ### Third-party APIs
 
-**最大输出** optionally caps each Responses request, not the whole conversation. Set a positive integer, save, then re-enable the profile. With a cap, the switcher must stay running (the tray is fine): its authenticated loopback relay adds `max_output_tokens` to `/responses` requests. The provider must support the field. Leaving it blank keeps the original direct connection. The relay accepts uncompressed JSON requests up to 32 MiB and supports streaming replies.
+**最大输出** optionally caps each Responses request, not the whole conversation. The authenticated loopback relay adds `max_output_tokens` when set. Monitoring also uses this relay; keep the switcher running (the tray is fine). Disable monitoring AND clear the cap to connect directly. The relay supports streaming replies and uncompressed JSON requests (128 MiB by default, adjustable from 1–256 MiB). **413 推荐设置** selects 128,000 context tokens and 75% early compaction. **请求诊断** distinguishes local from upstream 413s and tracks selected root Codex settings read-only. Save, quit Codex, re-enable the profile, and restart Codex to apply changes.
 
 Use **添加 API** with a trusted Responses-compatible base URL (including `/v1` if required). Focusing the model field after changing the endpoint or key requests `GET /models`; manual IDs also work. Set context in tokens, image input and reasoning effort. Defaults follow GPT-6.3-Astra (low); choose 不发送 to omit the effort. **编辑 API** edits the selected profile. Quit Codex, enable the profile and start a new thread. **恢复原配置** restores previous settings. API mode leaves login files alone. It uses `model_catalog_json` and a managed section in `config.toml`; avoid editing that section. The profile file `api-profiles.dat` uses Windows current-user encryption, but the active key is present in plaintext in Codex configuration. Never share that configuration. Chat Completions-only services need a separate adapter.
 
@@ -61,7 +61,7 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
     /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
     /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
-    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\OutputRelay.cs src\History.cs src\HistoryDialog.cs src\Help.cs
+    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\OutputRelay.cs src\RequestHealth.cs src\History.cs src\HistoryDialog.cs src\Help.cs
 ```
 
 Use Visual Studio 2022 Developer Command Prompt (Roslyn). Regenerate the icon:
@@ -107,9 +107,16 @@ IconGen.exe .
 
 ### 第三方 API
 
-**上下文与最大输出**：新建 API 时，上下文默认使用 M（1 M = 1,000,000 tokens），每次请求的最大输出默认使用 K（1 K = 1,000 tokens）。可直接输入 `0.5M`、`8.192K`，右侧实时显示换算后的整数。也可切换至 `tokens` 输入原始值，已有配置仍按原单位显示。切换单位时保留实际 token 数。换算后必须是正整数，最大输出不得超过已填的上下文长度。保存后需重新启用配置。最大输出留空或清空后重新启用，仍按原方式直连，使用服务商默认值。
+**上下文与最大输出**：上下文默认使用 M（1 M = 1,000,000 tokens），每次请求的最大输出默认使用 K（1 K = 1,000 tokens）。可直接输入 `0.5M`、`8.192K`，右侧实时显示换算后的整数。也可切换至 `tokens` 输入原始值。最大输出不得超过上下文。关闭监测且清空最大输出后重新启用可恢复直连。
 
-设置上限后，请先启动切换器再使用 Codex，使用期间可将切换器最小化到托盘。切换器只在本机 `127.0.0.1` 监听，使用独立令牌校验请求，向 `/responses` 请求加入 `max_output_tokens` 并转发到所选服务商。若请求已有更小的上限，则保留较小值。上限按单次请求计算，可能包含推理 token，不等于整段对话的总量。实际执行取决于服务商是否支持该参数。本机转发支持流式回复，接收不超过 32 MiB 的未压缩 JSON 请求。
+启用监测或设置最大输出后，请先启动切换器再使用 Codex，可缩到托盘。切换器只在 `127.0.0.1` 监听，使用独立令牌校验请求，支持流式回复和未压缩 JSON 请求。仅设置最大输出时向 `/responses` 添加 `max_output_tokens`，若请求已有更小的上限则保留较小值。上限可能包含推理 token，实际执行取决于服务商。
+
+### 预防与诊断 413
+
+1. 选中第三方 API → **编辑 API → 413 推荐设置**。这会设置 0.128 M 上下文、75% 提前压缩、128 MiB 本机上限并开启监测，保留最大输出。请核实模型实际支持的上下文。保存后完全退出 Codex，重新启用 API，再启动 Codex。旧直连配置不会自行改为转发。
+2. 启用时按上下文比例写入 `model_auto_compact_token_limit`（示例为 96,000），保留原配置中更早的正数阈值。上下文留空时参考原配置的同名模型窗口，未知时采用 96,000。关闭提前压缩表示沿用原配置或 Codex 默认行为，不禁用 Codex 自身压缩。恢复配置时原值还原。
+3. **请求诊断**每 2 秒只读检查 `CODEX_HOME/config.toml` 中模型、推理等级、上下文、自动压缩、回合结束压缩和工具输出等顶层值；显示建议，不热改配置，不代表 profile、命令行或运行时最终生效值。最近 100 条记录只保留在内存，不存储密钥、请求正文、附件、回复或 URL 参数。直连与官方账号请求不经过切换器，无法监测其请求体。仅设置输出而未勾选监测时仍提示 413。
+4. **本机 413** 表示未发往上游，可减少附件或调整本机上限（1–256 MiB）。**上游 413** 表示网关或服务商拒绝，提高本机上限无效。请减少图片、调低压缩阈值或联系服务商。token 数与实际字节数没有固定换算关系；单次大附件仍可能超限。若 `/responses/compact` 本身返回 413，建议新建会话，旧记录不删除。
 
 点「添加 API」，填写可信的 Responses 兼容地址（按服务商要求包含 `/v1`）和密钥。修改地址或密钥后进入模型框会自动请求 `GET /models`，也可手填。上下文单位为 tokens；识图和推理档位需要服务商支持，默认参照 GPT-6.3-Astra 的 low，不支持时选「不发送」。选中条目点「编辑 API」，保存后需重新启用。完全退出 Codex 后切换，重启并新建对话。点「恢复原配置」可以退出 API 模式。仅支持 Chat Completions 的服务需另行适配。
 
@@ -142,7 +149,7 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
     /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
     /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
-    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\OutputRelay.cs src\History.cs src\HistoryDialog.cs src\Help.cs
+    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\OutputRelay.cs src\RequestHealth.cs src\History.cs src\HistoryDialog.cs src\Help.cs
 ```
 
 请使用 Visual Studio 2022 开发者命令提示符（Roslyn）。重新生成图标：
