@@ -36,6 +36,8 @@ A tiny, portable, single-file Windows GUI for switching between multiple **OpenA
 
 ### Third-party APIs
 
+**最大输出** optionally caps each Responses request, not the whole conversation. Set a positive integer, save, then re-enable the profile. With a cap, the switcher must stay running (the tray is fine): its authenticated loopback relay adds `max_output_tokens` to `/responses` requests. The provider must support the field. Leaving it blank keeps the original direct connection. The relay accepts uncompressed JSON requests up to 32 MiB and supports streaming replies.
+
 Use **添加 API** with a trusted Responses-compatible base URL (including `/v1` if required). Focusing the model field after changing the endpoint or key requests `GET /models`; manual IDs also work. Set context in tokens, image input and reasoning effort. Defaults follow GPT-6.3-Astra (low); choose 不发送 to omit the effort. **编辑 API** edits the selected profile. Quit Codex, enable the profile and start a new thread. **恢复原配置** restores previous settings. API mode leaves login files alone. It uses `model_catalog_json` and a managed section in `config.toml`; avoid editing that section. The profile file `api-profiles.dat` uses Windows current-user encryption, but the active key is present in plaintext in Codex configuration. Never share that configuration. Chat Completions-only services need a separate adapter.
 
 ### Unified Codex history
@@ -59,7 +61,7 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
     /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
     /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
-    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs src\Help.cs
+    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\OutputRelay.cs src\History.cs src\HistoryDialog.cs src\Help.cs
 ```
 
 Use Visual Studio 2022 Developer Command Prompt (Roslyn). Regenerate the icon:
@@ -105,6 +107,10 @@ IconGen.exe .
 
 ### 第三方 API
 
+**上下文与最大输出**：新建 API 时，上下文默认使用 M（1 M = 1,000,000 tokens），每次请求的最大输出默认使用 K（1 K = 1,000 tokens）。可直接输入 `0.5M`、`8.192K`，右侧实时显示换算后的整数。也可切换至 `tokens` 输入原始值，已有配置仍按原单位显示。切换单位时保留实际 token 数。换算后必须是正整数，最大输出不得超过已填的上下文长度。保存后需重新启用配置。最大输出留空或清空后重新启用，仍按原方式直连，使用服务商默认值。
+
+设置上限后，请先启动切换器再使用 Codex，使用期间可将切换器最小化到托盘。切换器只在本机 `127.0.0.1` 监听，使用独立令牌校验请求，向 `/responses` 请求加入 `max_output_tokens` 并转发到所选服务商。若请求已有更小的上限，则保留较小值。上限按单次请求计算，可能包含推理 token，不等于整段对话的总量。实际执行取决于服务商是否支持该参数。本机转发支持流式回复，接收不超过 32 MiB 的未压缩 JSON 请求。
+
 点「添加 API」，填写可信的 Responses 兼容地址（按服务商要求包含 `/v1`）和密钥。修改地址或密钥后进入模型框会自动请求 `GET /models`，也可手填。上下文单位为 tokens；识图和推理档位需要服务商支持，默认参照 GPT-6.3-Astra 的 low，不支持时选「不发送」。选中条目点「编辑 API」，保存后需重新启用。完全退出 Codex 后切换，重启并新建对话。点「恢复原配置」可以退出 API 模式。仅支持 Chat Completions 的服务需另行适配。
 
 API 模式不替换登录文件，使用 `model_catalog_json` 和 `config.toml` 的托管区，请勿手动修改该区。`api-profiles.dat` 由 Windows 当前用户加密，启用时密钥会以明文写入 Codex 配置，切勿分享配置。
@@ -136,7 +142,7 @@ csc /nologo /target:winexe /optimize+ /platform:x64 ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Core.dll ^
     /r:System.Net.Http.dll /r:System.Web.Extensions.dll ^
     /resource:THIRD-PARTY-NOTICES.md,ThirdPartyNotices ^
-    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\History.cs src\HistoryDialog.cs src\Help.cs
+    src\Program.cs src\Quota.cs src\Api.cs src\ApiConfig.cs src\OutputRelay.cs src\History.cs src\HistoryDialog.cs src\Help.cs
 ```
 
 请使用 Visual Studio 2022 开发者命令提示符（Roslyn）。重新生成图标：

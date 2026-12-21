@@ -6,6 +6,9 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -143,6 +146,149 @@ internal static class QuotaTests
         }
     }
 
+    static void TestOutputLimit()
+    {
+        Check(TokenField.Parse(" ", "K", "") == null, "Blank means direct connection");
+        Check(TokenField.Parse(" 8192 ", "tokens", "") == 8192, "Output limit");
+        Check(TokenField.Parse("1", "M", "") == 1000000, "Decimal millions");
+        Check(TokenField.Parse("0.128", "M", "") == 128000, "Fractional millions");
+        Check(TokenField.Parse("0.000001", "M", "") == 1, "Single token in millions");
+        Check(TokenField.Parse("32", "K", "") == 32000, "Decimal thousands");
+        Check(TokenField.Parse("8.192", "K", "") == 8192, "Fractional thousands");
+        Check(TokenField.Parse("2147.483647", "M", "") == int.MaxValue, "Largest supported amount");
+        foreach (var input in new[] { "0", "-3", "1.5", "32k", "9999999999999" })
+        {
+            bool rejected = false;
+            try { TokenField.Parse(input, "tokens", ""); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, "Reject invalid output: " + input);
+        }
+        foreach (var input in new[] { "0.0001", "-2", "1.2.3", "2147483.648", "1e3" })
+        {
+            bool rejected = false;
+            try { TokenField.Parse(input, "K", ""); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, "No rounding or overflow: " + input);
+        }
+        var legacy = new JavaScriptSerializer().Deserialize<ApiProfile>("{\"Context\":\"32768\",\"Effort\":\"low\"}");
+        Check(legacy.MaxOutputTokens == null, "Old profiles have no limit");
+        using (var editor = new ApiEditor(null))
+        {
+            Check(editor.Controls["MaxOutputTokens"].Text == "", "Add API starts blank");
+            Check(editor.Controls["ContextUnit"].Text == "M" && editor.Controls["MaxOutputTokensUnit"].Text == "K", "New display units");
+        }
+        legacy.Id = Guid.NewGuid().ToString("N");
+        legacy.Model = "demo-model"; legacy.Name = "示例 API"; legacy.Url = "https://api.example.com/v1";
+        using (var editor = new ApiEditor(legacy))
+        {
+            editor.StartPosition = FormStartPosition.Manual;
+            editor.Location = new Point(-5000, -5000);
+            editor.ShowInTaskbar = false;
+            editor.Show();
+            var context = editor.Controls["Context"];
+            var output = editor.Controls["MaxOutputTokens"];
+            var contextUnit = (ComboBox)editor.Controls["ContextUnit"];
+            var outputUnit = (ComboBox)editor.Controls["MaxOutputTokensUnit"];
+            Check(context.Text == "32768" && contextUnit.Text == "tokens", "Legacy raw fields");
+            contextUnit.SelectedItem = "M";
+            Check(context.Text == "0.032768", "Switching units preserves the amount");
+            contextUnit.SelectedItem = "tokens";
+            Check(context.Text == "32768", "Exact round-trip to tokens");
+            context.Text = "0.5m";
+            output.Text = "8.192K";
+            Check(context.Text == "0.5" && contextUnit.Text == "M", "Lowercase M suffix");
+            Check(output.Text == "8.192" && outputUnit.Text == "K", "K suffix");
+            outputUnit.SelectedItem = "tokens";
+            Check(output.Text == "8192", "K to raw tokens");
+            outputUnit.SelectedItem = "K";
+            using (var image = new Bitmap(editor.Width, editor.Height))
+            {
+                editor.DrawToBitmap(image, new Rectangle(Point.Empty, editor.Size));
+                image.Save(Path.Combine(Paths.ExeDir, "..", "api-preview.png"), ImageFormat.Png);
+            }
+            editor.AcceptButton.PerformClick();
+            Check(editor.Result?.MaxOutputTokens == 8192, "Save edited limit");
+            Check(editor.Result.Context == "500000", "Context stored in raw tokens");
+            ApiProfile.Save(new List<ApiProfile> { editor.Result });
+        }
+        var profile = ApiProfile.Load().Single();
+        using (var editor = new ApiEditor(profile))
+        {
+            Check(editor.Controls["MaxOutputTokens"].Text == "8.192" && editor.Controls["MaxOutputTokensUnit"].Text == "K", "Saved output unit");
+            Check(editor.Controls["Context"].Text == "0.5" && editor.Controls["ContextUnit"].Text == "M", "Saved context unit");
+        }
+        Check(OutputRelay.LimitBody("{\"max_output_tokens\":128}", 8192).Contains(":128"), "Keep smaller request cap");
+        Task.Run(() => TestRelay(profile)).GetAwaiter().GetResult();
+    }
+
+    static async Task TestRelay(ApiProfile profile)
+    {
+        var config = Path.Combine(Paths.Home, "config.toml");
+        File.WriteAllText(config, "model = \"default\"\n");
+        using (var server = new HttpListener())
+        using (var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(6) })
+        {
+            var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            profile.Url = "http://127.0.0.1:" + port + "/v1";
+            server.Prefixes.Add(profile.Url + "/");
+            server.Start();
+            profile.Secret = "test-only-key";
+            ApiProfile.Save(new List<ApiProfile> { profile });
+            try
+            {
+                ApiConfig.Apply(profile);
+                var text = File.ReadAllText(config);
+                Check(text.Contains("model_context_window = 500000"), "Codex reads the converted context");
+                Check(!text.Contains(profile.Secret) && text.Contains("# cas-output-relay"), "Relay hides upstream secret");
+                string host = Regex.Match(text, "base_url = \"([^\"]+)\"").Groups[1].Value;
+                string token = Regex.Match(text, "experimental_bearer_token = \"([^\"]+)\"").Groups[1].Value;
+                Check(host.StartsWith("http://127.0.0.1:") && token.Length == 32, "Local config only");
+                ApiConfig.StopRelay();
+                ApiConfig.ResumeRelay();
+                Check(ApiConfig.Relaying, "Restore relay after restart");
+                using (var denied = await client.PostAsync(host + "/responses", new StringContent("{}")))
+                    Check(denied.StatusCode == HttpStatusCode.Unauthorized, "Deny unauthenticated request");
+                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                using (var denied = await client.PostAsync(host + "/unexpected", new StringContent("{}")))
+                    Check(denied.StatusCode == HttpStatusCode.NotFound, "Deny unrelated path");
+                var request = new HttpRequestMessage(HttpMethod.Post, host + "/responses") {
+                    Content = new StringContent("{\"model\":\"demo-model\",\"input\":\"你好\",\"stream\":true}", Encoding.UTF8, "application/json")
+                };
+                var pending = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+                var incoming = server.GetContextAsync();
+                if (await Task.WhenAny(incoming, Task.Delay(6000)) != incoming) throw new TimeoutException("No upstream request");
+                var ctx = await incoming;
+                Check(ctx.Request.RawUrl == "/v1/responses" && ctx.Request.Headers["Authorization"] == "Bearer test-only-key", "Upstream path and auth");
+                using (var reader = new StreamReader(ctx.Request.InputStream))
+                {
+                    var data = new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
+                    Check((int)data["max_output_tokens"] == 8192 && (string)data["input"] == "你好" && (bool)data["stream"], "Real request body carries limit");
+                }
+                ctx.Response.ContentType = "text/event-stream";
+                ctx.Response.SendChunked = true;
+                var chunk = Encoding.UTF8.GetBytes("data: first\n\n");
+                await ctx.Response.OutputStream.WriteAsync(chunk, 0, chunk.Length);
+                await ctx.Response.OutputStream.FlushAsync();
+                using (var response = await pending)
+                using (var reader = new StreamReader(await response.Content.ReadAsStreamAsync()))
+                {
+                    var first = reader.ReadLineAsync();
+                    Check(await Task.WhenAny(first, Task.Delay(4000)) == first && await first == "data: first", "Stream before upstream closes");
+                    ctx.Response.Close();
+                }
+                profile.MaxOutputTokens = null;
+                ApiConfig.Apply(profile);
+                Check(!ApiConfig.Relaying && File.ReadAllText(config).Contains(profile.Url), "Clearing limit restores direct URL");
+                ApiConfig.Apply(null);
+                Check(File.ReadAllText(config) == "model = \"default\"\n", "Restore original config");
+            }
+            finally { ApiConfig.StopRelay(); }
+        }
+    }
+
     [STAThread]
     static int Main()
     {
@@ -152,6 +298,7 @@ internal static class QuotaTests
             Application.SetCompatibleTextRenderingDefault(false);
             TestLimits();
             TestForm();
+            TestOutputLimit();
             Console.WriteLine("PASS: " + passed + " checks");
             return 0;
         }

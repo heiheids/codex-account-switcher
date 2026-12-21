@@ -588,6 +588,9 @@ namespace CodexAccountSwitcher
             Resize += (s,e) => { if (quotaTimer.Enabled != CanQuery) RestartQueries(); };
             Disposed += (s,e) => { queries?.Cancel(); queries?.Dispose(); quotaTimer.Dispose(); };
             RefreshList();
+            try { ApiConfig.ResumeRelay(); }
+            catch (Exception) { SetStatus("本机输出限制转发未启动。请完全退出 Codex，然后重新启用该 API。", true); }
+            Disposed += (s,e) => ApiConfig.StopRelay();
 
             if (startHidden)
             {
@@ -617,6 +620,8 @@ namespace CodexAccountSwitcher
 
         private void ExitApp()
         {
+            if (ApiConfig.Relaying && MessageBox.Show(this, "退出会停止最大输出限制转发，当前 API 将无法连接。下次使用 Codex 前请先启动切换器。\n\n仍要退出吗？",
+                "停止本机转发", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             ExitFlag.Called = true;
             tray.Visible = false;
             tray.Dispose();
@@ -793,7 +798,9 @@ namespace CodexAccountSwitcher
                     bool current = active == api.Id;
                     var entry = new Account {Id = "api:" + api.Id, Api = api};
                     if(current) { currentId=entry.Id; apiStatus=api.Name + " · " + api.Model; }
-                    newRows.Add(new RowInfo { Account=entry, Label=api.Name + "  /  " + api.Model, Plan="API", Note=api.Effort + (api.Vision?" · 识图":""), IsCurrent=current,
+                    string note = string.Join(" · ", new[] { api.MaxOutputTokens.HasValue ? "输出 ≤ " + api.MaxOutputTokens : null,
+                        api.Effort, api.Vision ? "识图" : null }.Where(t => !string.IsNullOrEmpty(t)));
+                    newRows.Add(new RowInfo { Account=entry, Label=api.Name + "  /  " + api.Model, Plan="API", Note=note, IsCurrent=current,
                         Status=current ? (ApiConfig.Current(api)?"● 当前生效":"● 待重新启用") : "已保存" });
                 }
             } catch(Exception) { error="API 列表无法解密或读取，请检查当前 Windows 用户和数据文件。"; }
@@ -1069,7 +1076,8 @@ namespace CodexAccountSwitcher
         private void SwitchApi(ApiProfile p)
         {
             if(HasCodexRunning()) { SetStatus("请完全退出 Codex 后再切换。",true); return; }
-            if(p!=null && MessageBox.Show(this,"将模型请求和附带的上下文发送到：\n"+p.Url+"\n模型："+p.Model+"\n仅在信任该服务时继续。","启用第三方 API",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return;
+            var limitNotice = p?.MaxOutputTokens == null ? "" : "\n最大输出：" + p.MaxOutputTokens + " tokens / 次。请求经本机转发，请保持切换器运行。";
+            if(p!=null && MessageBox.Show(this,"将模型请求和附带的上下文发送到：\n"+p.Url+"\n模型："+p.Model+limitNotice+"\n仅在信任该服务时继续。","启用第三方 API",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return;
             ApiConfig.Apply(p);
             selectedId=p==null?null:"api:"+p.Id;
             RefreshList();

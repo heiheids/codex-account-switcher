@@ -15,6 +15,24 @@ namespace CodexAccountSwitcher
         // Shared provider convention adapted from CC Switch (see THIRD-PARTY-NOTICES.md).
         const string Mirror = "# cas-unified-official\r\nmodel_provider = \"custom\"\r\nmodel_providers.custom = { name = \"OpenAI\", requires_openai_auth = true, supports_websockets = true, wire_api = \"responses\" }\r\n# cas-end\r\n";
         static readonly Regex Block = new Regex(@"\A# cas-api ([a-f0-9]{32}) ([a-f0-9]{32})\n[\s\S]*?^# cas-end\n", RegexOptions.Multiline);
+        static OutputRelay relay;
+        internal static bool Relaying => relay != null;
+        internal static void StopRelay()
+        {
+            relay?.Dispose();
+            relay = null;
+        }
+
+        internal static void ResumeRelay()
+        {
+            var block = Block.Match(Normalize(Read()));
+            if (relay != null || !block.Success || !block.Value.Contains("\n# cas-output-relay\n")) return;
+            var active = ApiProfile.Load().FirstOrDefault(p => p.Id == block.Groups[1].Value && p.Revision == block.Groups[2].Value);
+            var route = Regex.Match(block.Value, @", base_url = ""http://127\.0\.0\.1:(\d{5})"", wire_api = ""responses"", experimental_bearer_token = ""([a-f0-9]{32})"" \}\n# cas-end\n\z");
+            if (active?.MaxOutputTokens == null || !route.Success || !int.TryParse(route.Groups[1].Value, out int port) || port < 49152 || port > 65535)
+                throw new IOException("输出限制配置已变更，请重新启用对应的 API。");
+            relay = OutputRelay.Start(active, port, route.Groups[2].Value);
+        }
         static bool Shared(string text) { var t=Normalize(text); return t.StartsWith(MirrorLf,StringComparison.Ordinal) || Block.Match(t).Value.Contains("\nmodel_provider = \"custom\"\n"); }
         internal static bool Unified => Shared(Read());
         static void CheckShared(string original) {
@@ -98,6 +116,16 @@ namespace CodexAccountSwitcher
         }
         internal static void Apply(ApiProfile p)
         {
+            // Start before committing the new config; a bind/write failure leaves the old route alive.
+            var next = p?.MaxOutputTokens == null ? null : OutputRelay.Start(p);
+            try { WriteConfig(p, next); }
+            catch { next?.Dispose(); throw; }
+            StopRelay();
+            relay = next;
+        }
+
+        static void WriteConfig(ApiProfile p, OutputRelay next)
+        {
             string before=Read(); var norm=Normalize(before);
             if(p==null && !Block.IsMatch(norm) && !norm.Contains("# cas-api ")) return;
             bool shared=Shared(norm);
@@ -113,8 +141,10 @@ namespace CodexAccountSwitcher
                     .AppendLine("model = "+Q(p.Model)).AppendLine("model_provider = "+Q(provider)).AppendLine("model_catalog_json = "+Q(file));
                 if(p.Context!="") text.AppendLine("model_context_window = "+int.Parse(p.Context));
                 if(p.Effort!="") text.AppendLine("model_reasoning_effort = "+Q(p.Effort));
-                text.Append("model_providers."+provider+" = { name = "+Q(p.Name)+", base_url = "+Q(p.Url)+", wire_api = \"responses\"");
-                if(p.Secret!="") text.Append(", experimental_bearer_token = "+Q(p.Secret));
+                if(next!=null) text.AppendLine("# cas-output-relay");
+                text.Append("model_providers."+provider+" = { name = "+Q(p.Name)+", base_url = "+Q(next?.BaseUrl ?? p.Url)+", wire_api = \"responses\"");
+                var token = next?.LocalKey ?? p.Secret;
+                if(!string.IsNullOrEmpty(token)) text.Append(", experimental_bearer_token = "+Q(token));
                 result=text.AppendLine(" }").AppendLine("# cas-end").ToString()+tail;
                 Paths.AtomicWrite(file,Catalog(p));
             }

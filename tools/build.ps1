@@ -8,7 +8,7 @@ $compiler = Join-Path $Matches[2] "$($Matches[1])\Roslyn\bincore\csc.dll"
 $fx = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $refs = 'mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Security','System.Net.Http' |
     ForEach-Object { "/r:$fx\$_.dll" }
-$sources = 'Program','Quota','Api','ApiConfig','History','HistoryDialog','Help' | ForEach-Object { "$root\src\$_.cs" }
+$sources = 'Program','Quota','Api','ApiConfig','OutputRelay','History','HistoryDialog','Help' | ForEach-Object { "$root\src\$_.cs" }
 $options = '/nologo','/langversion:latest','/noconfig','/nostdlib+','/platform:x64','/optimize+',
     "/win32icon:$root\src\app.ico", "/win32manifest:$root\src\app.manifest",
     "/resource:$root\src\app.ico,CodexAccountSwitcher.app.ico", "/resource:$root\THIRD-PARTY-NOTICES.md,ThirdPartyNotices"
